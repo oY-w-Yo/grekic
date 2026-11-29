@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from vkoga2.point_selection import (
+from grekic.greedy import (
     BetaGreedyPointSelectionRule,
     PointSelectionResult,
     point_selection_rule_from_config,

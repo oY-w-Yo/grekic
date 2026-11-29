@@ -4,9 +4,12 @@ import pickle
 import numpy as np
 import pytest
 
-from vkoga2.distances import pairwise_distance, pairwise_euclidean_distance
-from vkoga2.validation import as_valid_point_matrix
-from vkoga2.kernels import (
+from grekic.utils import (
+    as_valid_point_matrix,
+    pairwise_distance,
+    pairwise_euclidean_distance,
+)
+from grekic.kernel import (
     GaussianKernel,
     Matern32Kernel,
     PolynomialKernel,
@@ -224,7 +227,22 @@ def test_gamma_zero_flat_limit_for_rbf_kernels():
     X = np.array([[0.0, 0.0], [1.0, 2.0]])
     Y = np.array([[3.0, 4.0], [5.0, 6.0], [0.0, 0.0]])
 
-    np.testing.assert_allclose(GaussianKernel(gamma=0.0).eval(X, Y), np.ones((2, 3)))
+    gaussian = GaussianKernel(gamma=0.0)
+    np.testing.assert_allclose(gaussian.eval(X, Y), np.ones((2, 3)))
+    np.testing.assert_array_equal(
+        gaussian.partial_derivative(X, Y, alpha=(1, 0), beta=(0, 0)),
+        np.zeros((2, 3)),
+    )
+    np.testing.assert_array_equal(
+        list(
+            gaussian.partial_derivatives(
+                X,
+                Y,
+                [((1, 0), (0, 0)), ((2, 0), (2, 0))],
+            )
+        ),
+        [np.zeros((2, 3)), np.zeros((2, 3))],
+    )
     np.testing.assert_allclose(Matern32Kernel(gamma=0.0).eval(X, Y), np.ones((2, 3)))
 
 
@@ -249,6 +267,149 @@ def test_rbf_second_argument_derivatives_match_symmetry():
         kernel.laplacian_wrt_second(X, Y),
         kernel.laplacian_wrt_first(X, Y),
     )
+
+
+def test_gaussian_partial_derivatives_reconstruct_named_derivative_apis():
+    X = np.array([[-0.7, 0.2], [0.1, -0.4], [0.8, 0.6]])
+    Y = np.array([[-0.5, -0.1], [0.4, 0.9]])
+    kernel = GaussianKernel(gamma=0.7)
+    dimension = X.shape[1]
+    zero = (0,) * dimension
+
+    np.testing.assert_array_equal(
+        kernel.partial_derivative(X, Y, zero, zero),
+        kernel.eval(X, Y),
+    )
+
+    gradient_first = np.stack([
+        kernel.partial_derivative(
+            X,
+            Y,
+            tuple(1 if coordinate == i else 0 for coordinate in range(dimension)),
+            zero,
+        )
+        for i in range(dimension)
+    ], axis=2)
+    gradient_second = np.stack([
+        kernel.partial_derivative(
+            X,
+            Y,
+            zero,
+            tuple(1 if coordinate == i else 0 for coordinate in range(dimension)),
+        )
+        for i in range(dimension)
+    ], axis=2)
+    np.testing.assert_allclose(
+        gradient_first,
+        kernel.gradient_wrt_first(X, Y),
+        rtol=0.0,
+        atol=1e-14,
+    )
+    np.testing.assert_allclose(
+        gradient_second,
+        kernel.gradient_wrt_second(X, Y),
+        rtol=0.0,
+        atol=1e-14,
+    )
+
+    second_orders = [
+        tuple(2 if coordinate == i else 0 for coordinate in range(dimension))
+        for i in range(dimension)
+    ]
+    laplacian_first = sum(
+        kernel.partial_derivative(X, Y, order, zero)
+        for order in second_orders
+    )
+    laplacian_second = sum(
+        kernel.partial_derivative(X, Y, zero, order)
+        for order in second_orders
+    )
+    bilaplacian = sum(
+        kernel.partial_derivative(X, Y, left_order, right_order)
+        for left_order in second_orders
+        for right_order in second_orders
+    )
+    np.testing.assert_allclose(
+        laplacian_first,
+        kernel.laplacian_wrt_first(X, Y),
+        rtol=0.0,
+        atol=2e-14,
+    )
+    np.testing.assert_allclose(
+        laplacian_second,
+        kernel.laplacian_wrt_second(X, Y),
+        rtol=0.0,
+        atol=2e-14,
+    )
+    np.testing.assert_allclose(
+        bilaplacian,
+        kernel.bilaplacian(X, Y),
+        rtol=1e-14,
+        atol=5e-14,
+    )
+
+
+def test_gaussian_partial_derivatives_match_individual_calls():
+    kernel = GaussianKernel(gamma=0.7)
+    X = np.array([[-0.7, 0.2], [0.1, -0.4], [0.8, 0.6]])
+    Y = np.array([[-0.5, -0.1], [0.4, 0.9]])
+    zero = (0, 0)
+    first = ((1, 0), (0, 1))
+    second = ((2, 0), (0, 2))
+    orders = (zero, *first, *second)
+    requests = [
+        (alpha, beta) for alpha in orders for beta in orders
+    ]
+
+    blocks = list(kernel.partial_derivatives(X, Y, requests))
+
+    assert len(blocks) == len(requests)
+    for block, (alpha, beta) in zip(blocks, requests):
+        np.testing.assert_allclose(
+            block,
+            kernel.partial_derivative(X, Y, alpha, beta),
+            rtol=1e-13,
+            atol=1e-14,
+        )
+
+
+def test_gaussian_specific_mixed_third_partial_matches_finite_difference():
+    kernel = GaussianKernel(gamma=0.8)
+    X = np.array([[-0.3], [0.6]])
+    Y = np.array([[0.2], [0.9]])
+    step = 1e-5
+
+    actual = kernel.partial_derivative(X, Y, alpha=(2,), beta=(1,))
+    forward = kernel.partial_derivative(
+        X,
+        Y + step,
+        alpha=(2,),
+        beta=(0,),
+    )
+    backward = kernel.partial_derivative(
+        X,
+        Y - step,
+        alpha=(2,),
+        beta=(0,),
+    )
+
+    np.testing.assert_allclose(
+        actual,
+        (forward - backward) / (2.0 * step),
+        rtol=2e-9,
+        atol=2e-9,
+    )
+
+
+def test_partial_derivative_validates_multi_index_dimensions():
+    kernel = GaussianKernel(gamma=1.0)
+    X = np.array([[0.0, 0.0]])
+    Y = np.array([[1.0, 1.0]])
+
+    with pytest.raises(ValueError, match="alpha must have length 2"):
+        kernel.partial_derivative(X, Y, alpha=(1,), beta=(0, 0))
+    with pytest.raises(ValueError, match="beta must have length 2"):
+        kernel.partial_derivative(X, Y, alpha=(0, 0), beta=(1,))
 
 
 def test_gaussian_bilaplacian_matches_closed_form_and_finite_difference():
@@ -291,3 +452,10 @@ def test_non_gaussian_bilaplacian_not_implemented_for_now():
 
     with pytest.raises(NotImplementedError, match="bilaplacian"):
         kernel.bilaplacian(np.array([[0.0]]), np.array([[1.0]]))
+    with pytest.raises(NotImplementedError, match="partial_derivative"):
+        kernel.partial_derivative(
+            np.array([[0.0]]),
+            np.array([[1.0]]),
+            alpha=(1,),
+            beta=(0,),
+        )

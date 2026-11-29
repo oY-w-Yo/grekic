@@ -1,7 +1,7 @@
-"""Model-selection rules for rebuilt VKOGA paths.
+"""Model-selection rules for greedy kernel paths.
 
-This module is intentionally independent from the eventual full history object.
-For now, rules operate on simple mapping records.
+Rules operate on simple mapping records and remain independent of the full
+history object.
 """
 
 from __future__ import annotations

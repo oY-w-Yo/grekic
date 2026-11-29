@@ -1,4 +1,4 @@
-"""Kernel objects for the rebuilt VKOGA core.
+"""Kernel families and their differential evaluations.
 
 The kernels in this module are immutable, pickleable, and use explicit
 parameter semantics.  They intentionally do not implement a mutable
@@ -14,8 +14,14 @@ from typing import Any, Dict
 
 import numpy as np
 
-from .distances import pairwise_distance, pairwise_euclidean_distance
-from .validation import (
+from ..utils.distances import pairwise_distance, pairwise_euclidean_distance
+from .differentiation import (
+    DerivativeCache,
+    DifferentiableFunction,
+    MultiIndex,
+    validate_multi_index,
+)
+from ..utils.validation import (
     as_valid_point_matrix,
     validate_nonnegative_float,
     validate_positive_int,
@@ -32,6 +38,16 @@ class Kernel(ABC):
     Controls whether the solver computes a condition number in
     ``model_summary()`` (only when ``n_selected <= 2000``).
     """
+
+    def is_spd_on(self, points) -> bool:
+        """Return whether strict positive definiteness is guaranteed on points.
+
+        The base implementation represents a global kernel property.  Kernels
+        whose strict positive definiteness depends on the supplied point set
+        can override this method without changing ``is_spd``.
+        """
+        del points
+        return self.is_spd
 
     @property
     @abstractmethod
@@ -62,6 +78,28 @@ class Kernel(ABC):
         raise NotImplementedError(
             f"{type(self).__name__} does not implement gradient_wrt_first()."
         )
+
+    def partial_derivative(self, X, Y, alpha, beta) -> np.ndarray:
+        """Return the concrete mixed partial ``D_x^alpha D_y^beta K(X, Y)``.
+
+        ``alpha`` and ``beta`` are multi-indices with one entry per spatial
+        coordinate. Kernels can implement only the derivative orders supported
+        by their smoothness and analytic representation.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement partial_derivative()."
+        )
+
+    def partial_derivatives(self, X, Y, requests):
+        """Yield one mixed-partial block per ``(alpha, beta)`` request.
+
+        Kernels whose analytic representation shares work across derivative
+        orders can override this method to reuse distance and profile
+        evaluations. The default implementation delegates each request to
+        :meth:`partial_derivative`.
+        """
+        for alpha, beta in requests:
+            yield self.partial_derivative(X, Y, alpha, beta)
 
     def gradient_wrt_second(self, X, Y) -> np.ndarray:
         """Gradient w.r.t. rows of Y."""
@@ -94,6 +132,53 @@ class Kernel(ABC):
     @abstractmethod
     def to_dict(self) -> Dict[str, Any]:
         """Return JSON-safe diagnostic metadata."""
+
+
+class KernelDifferentiableFunction(DifferentiableFunction):
+    """Expose a two-argument kernel on a flat ``2 * spatial_dimension`` space.
+
+    The evaluation argument is ``(X, Y)``. A flat multi-index is split into
+    the derivative orders for the first and second kernel arguments before the
+    request is delegated to ``Kernel.partial_derivative``.
+    """
+
+    def __init__(self, kernel: Kernel, spatial_dimension: int) -> None:
+        if not isinstance(kernel, Kernel):
+            raise TypeError("kernel must be a Kernel.")
+        spatial_dimension = validate_positive_int(
+            spatial_dimension,
+            name="spatial_dimension",
+        )
+        super().__init__(dimension=2 * spatial_dimension)
+        self.kernel = kernel
+        self.spatial_dimension = spatial_dimension
+
+    def _evaluate_derivative(
+        self,
+        argument,
+        multi_index: MultiIndex,
+        cache: DerivativeCache,
+    ):
+        del cache
+        if not isinstance(argument, (tuple, list)) or len(argument) != 2:
+            raise TypeError("Kernel evaluation argument must be a pair (X, Y).")
+        X = as_valid_point_matrix(argument[0], name="X")
+        Y = as_valid_point_matrix(argument[1], name="Y")
+        if X.shape[1] != self.spatial_dimension:
+            raise ValueError(
+                "X dimension must match spatial_dimension; "
+                f"got {X.shape[1]} and {self.spatial_dimension}."
+            )
+        if Y.shape[1] != self.spatial_dimension:
+            raise ValueError(
+                "Y dimension must match spatial_dimension; "
+                f"got {Y.shape[1]} and {self.spatial_dimension}."
+            )
+
+        split = self.spatial_dimension
+        alpha = multi_index[:split]
+        beta = multi_index[split:]
+        return self.kernel.partial_derivative(X, Y, alpha, beta)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -313,6 +398,110 @@ class GaussianKernel(RBFKernel):
         r_arr = np.asarray(r, dtype=float)
         phi = np.exp(-self.gamma * r_arr * r_arr)
         return 2.0 * self.gamma * phi * (2.0 * self.gamma * r_arr * r_arr - 1.0)
+
+    def partial_derivative(self, X, Y, alpha, beta) -> np.ndarray:
+        """Return ``D_x^alpha D_y^beta K(X, Y)`` for the Gaussian kernel."""
+        X_arr = as_valid_point_matrix(X, name="X")
+        Y_arr = as_valid_point_matrix(Y, name="Y")
+        if X_arr.shape[1] != Y_arr.shape[1]:
+            raise ValueError(
+                "X and Y must have the same feature dimension; "
+                f"got X.shape={X_arr.shape} and Y.shape={Y_arr.shape}."
+            )
+        dimension = X_arr.shape[1]
+        alpha = validate_multi_index(alpha, dimension=dimension, name="alpha")
+        beta = validate_multi_index(beta, dimension=dimension, name="beta")
+
+        difference = X_arr[:, np.newaxis, :] - Y_arr[np.newaxis, :, :]
+        sqrt_gamma = float(np.sqrt(self.gamma))
+        derivative_factor = np.ones(
+            (len(X_arr), len(Y_arr)),
+            dtype=float,
+        )
+        for coordinate, total_order in enumerate(
+            left + right for left, right in zip(alpha, beta)
+        ):
+            if total_order == 0:
+                continue
+            coefficients = np.zeros(total_order + 1, dtype=float)
+            coefficients[total_order] = 1.0
+            hermite_value = np.polynomial.hermite.hermval(
+                sqrt_gamma * difference[:, :, coordinate],
+                coefficients,
+            )
+            derivative_factor *= (-sqrt_gamma) ** total_order * hermite_value
+
+        second_argument_sign = -1.0 if sum(beta) % 2 else 1.0
+        return second_argument_sign * derivative_factor * self.eval(X_arr, Y_arr)
+
+    def partial_derivatives(self, X, Y, requests):
+        """Yield mixed-partial blocks for the Gaussian kernel.
+
+        The distance matrix, profile values and Hermite factors are computed
+        once and shared across all requested derivative orders.
+        """
+        X_arr = as_valid_point_matrix(X, name="X")
+        Y_arr = as_valid_point_matrix(Y, name="Y")
+        if X_arr.shape[1] != Y_arr.shape[1]:
+            raise ValueError(
+                "X and Y must have the same feature dimension; "
+                f"got X.shape={X_arr.shape} and Y.shape={Y_arr.shape}."
+            )
+        dimension = X_arr.shape[1]
+        validated = []
+        for alpha, beta in requests:
+            validated.append(
+                (
+                    validate_multi_index(
+                        alpha,
+                        dimension=dimension,
+                        name="alpha",
+                    ),
+                    validate_multi_index(
+                        beta,
+                        dimension=dimension,
+                        name="beta",
+                    ),
+                )
+            )
+
+        difference = X_arr[:, np.newaxis, :] - Y_arr[np.newaxis, :, :]
+        phi = self.eval(X_arr, Y_arr)
+        sqrt_gamma = float(np.sqrt(self.gamma))
+
+        required_orders = [set() for _ in range(dimension)]
+        for alpha, beta in validated:
+            for coordinate in range(dimension):
+                required_orders[coordinate].add(
+                    alpha[coordinate] + beta[coordinate]
+                )
+        hermite_values = []
+        for coordinate in range(dimension):
+            scaled = sqrt_gamma * difference[:, :, coordinate]
+            values = {}
+            for order in required_orders[coordinate]:
+                if order == 0:
+                    continue
+                coefficients = np.zeros(order + 1, dtype=float)
+                coefficients[order] = 1.0
+                values[order] = np.polynomial.hermite.hermval(
+                    scaled,
+                    coefficients,
+                )
+            hermite_values.append(values)
+
+        for alpha, beta in validated:
+            factor = phi.copy()
+            for coordinate in range(dimension):
+                order = alpha[coordinate] + beta[coordinate]
+                if order:
+                    factor *= (
+                        (-sqrt_gamma) ** order
+                        * hermite_values[coordinate][order]
+                    )
+            if sum(beta) % 2:
+                factor = -factor
+            yield factor
 
     def bilaplacian(self, X, Y) -> np.ndarray:
         """Return Δ_x Δ_y K(X, Y) for ``K = exp(-gamma * ||x-y||^2)``."""

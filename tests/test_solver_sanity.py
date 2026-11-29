@@ -1,16 +1,17 @@
 import numpy as np
 
-from vkoga2.data import build_training_data
-from vkoga2.kernels import GaussianKernel, Matern32Kernel
-from vkoga2.point_selection import point_selection_rule_from_config
-from vkoga2.solver import (
-    VKOGARebuilt,
-    GreedySolverState,
+from grekic import (
+    GaussianKernel,
+    GreKInterpolator,
+    Matern32Kernel,
+    build_training_data,
+    point_selection_rule_from_config,
 )
+from grekic.interpolation import GreedySolverState
 
 
 def _solver(kernel, max_centers, rule="f_greedy"):
-    return VKOGARebuilt(
+    return GreKInterpolator(
         kernel=kernel,
         point_selection_rule=point_selection_rule_from_config(rule),
         max_centers=max_centers,
@@ -51,7 +52,7 @@ def test_2d_circle_sdf_toy_full_center_interpolation_sanity():
     assert solver.n_selected_ == len(X)
 
 
-def test_full_center_vkoga2_matches_direct_kernel_solve_on_candidates():
+def test_full_center_grekic_matches_direct_kernel_solve_on_candidates():
     X = np.array([[-1.0], [-0.25], [0.5], [1.25]])
     y = np.array([0.5, -1.0, 2.0, -0.25])
     kernel = GaussianKernel(gamma=0.7)
@@ -72,7 +73,7 @@ def test_selected_centers_unique_and_selected_residuals_decay_in_manual_loop():
     kernel = GaussianKernel(gamma=1.2)
     selection_rule = point_selection_rule_from_config("f_greedy")
     state = GreedySolverState.create(data, kernel, max_centers=data.n_training_points)
-    solver = VKOGARebuilt(
+    solver = GreKInterpolator(
         kernel=kernel,
         point_selection_rule=selection_rule,
         max_centers=data.n_training_points,

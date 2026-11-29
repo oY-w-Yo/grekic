@@ -3,17 +3,24 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "vkoga2"
+name = "grekic"
 version = "0.1.0"
-description = "VKOGA-style greedy kernel solver core v2"
+description = "Greedy Kernel Interpolation and Generalized Collocation"
 requires-python = ">=3.10"
 dependencies = [
     "numpy",
 ]
 
 [tool.setuptools]
-packages = ["vkoga2"]
-package-dir = { "vkoga2" = "." }
+packages = [
+    "grekic",
+    "grekic.collocation",
+    "grekic.greedy",
+    "grekic.interpolation",
+    "grekic.kernel",
+    "grekic.utils",
+]
+package-dir = { "grekic" = "." }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

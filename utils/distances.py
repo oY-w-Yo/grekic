@@ -1,4 +1,4 @@
-"""Distance helpers for the rebuilt VKOGA core."""
+"""Distance helpers used by kernel evaluations."""
 
 from __future__ import annotations
 

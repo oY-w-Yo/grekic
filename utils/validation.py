@@ -1,4 +1,4 @@
-"""Shared input validation helpers for the rebuilt VKOGA core.
+"""Shared input validation helpers.
 
 Naming convention:
 

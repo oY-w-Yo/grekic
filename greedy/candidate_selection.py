@@ -1,4 +1,4 @@
-"""Selection rules for the rebuilt VKOGA core."""
+"""Candidate-selection rules for greedy kernel methods."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Optional
 
 import numpy as np
 
-from .validation import _as_1d_bool_array, _as_1d_finite_array
+from ..utils.validation import _as_1d_bool_array, _as_1d_finite_array
 
 
 @dataclass(frozen=True)
@@ -127,11 +127,12 @@ class BetaGreedyPointSelectionRule:
     def select(self, abs_residual, power, selected_mask) -> PointSelectionResult:
         """Select the next unselected candidate with the largest beta-greedy score.
 
-        Selection uses log-scores for numerical stability and performance (log is
-        cheaper than floating-point power).  Since log is strictly increasing,
-        ``argmax(log_score) == argmax(score)``, so the choice is identical to
-        using the raw scores.  The raw ``score`` is computed after selection for
-        readable history records.
+        Selection uses log-scores for numerical stability and performance.
+        Since log is strictly increasing, ``argmax(log_score)`` equals
+        ``argmax(score)`` up to floating-point ties. When several candidates
+        share the maximal log-score, the raw score breaks the tie so the choice
+        matches the raw-score argmax; raw is evaluated only on that tied set.
+        The raw ``score`` is computed after selection for history records.
         """
         abs_residual_arr = _as_1d_finite_array(abs_residual, name="abs_residual")
         power_arr = _as_1d_finite_array(power, name="power")
@@ -162,7 +163,19 @@ class BetaGreedyPointSelectionRule:
         if np.all(np.isneginf(masked_log_scores)):
             candidate_index = int(np.nonzero(available)[0][0])
         else:
-            candidate_index = int(np.argmax(masked_log_scores))
+            # Float log-scores can collapse a near-tie; the raw score preserves
+            # the ordering there. Raw is evaluated only inside the tied set.
+            best_log = float(np.max(masked_log_scores))
+            tied = available & (log_scores == best_log)
+            if np.count_nonzero(tied) > 1:
+                raw_scores = self._compute_scores(
+                    abs_residual_arr, power_arr
+                )
+                candidate_index = int(
+                    np.argmax(np.where(tied, raw_scores, -np.inf))
+                )
+            else:
+                candidate_index = int(np.argmax(masked_log_scores))
         score = self._compute_scores(
             abs_residual_arr[[candidate_index]],
             power_arr[[candidate_index]],

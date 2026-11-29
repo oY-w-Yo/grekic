@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pytest
 
-from vkoga2.history import GreedyHistory, GreedyStepRecord
+from grekic.greedy import GreedyHistory, GreedyStepRecord
 
 
 def _record(iteration=1, rmse=0.1):
