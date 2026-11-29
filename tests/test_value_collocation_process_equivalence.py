@@ -1,0 +1,110 @@
+import numpy as np
+import pytest
+
+from grekic.collocation import (
+    CollocationData,
+    FunctionalConditions,
+    ValueFunctional,
+)
+from grekic.collocation import GeneralizedKernelEvaluator, GreKCollocator
+from grekic import GaussianKernel, GreKInterpolator, point_selection_rule_from_config
+
+
+def _make_value_collocation_data(X, y):
+    split = 4
+    value = ValueFunctional()
+    return CollocationData(
+        conditions=(
+            FunctionalConditions(
+                name="left_values",
+                collocation_points=X[:split],
+                targets=y[:split],
+                functional=value,
+            ),
+            FunctionalConditions(
+                name="right_values",
+                collocation_points=X[split:],
+                targets=y[split:],
+                functional=value,
+            ),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "rule_name",
+    ["p_greedy", "f_times_p_greedy", "f_greedy", "f_over_p_greedy"],
+)
+def test_value_collocation_process_equals_grek_interpolator(rule_name):
+    X = np.array([[-1.0], [-0.72], [-0.31], [0.05], [0.39], [0.77], [1.0]])
+    y = np.cos(1.3 * X[:, 0]) + 0.2 * X[:, 0] ** 3 - 0.1 * X[:, 0]
+    X_query = np.linspace(-0.95, 0.95, 19)[:, None]
+    max_centers = 5
+    power_tol = 1e-14
+    kernel = GaussianKernel(gamma=0.85)
+    data = _make_value_collocation_data(X, y)
+    generalized_kernel_evaluator = GeneralizedKernelEvaluator(kernel)
+
+    model = GreKInterpolator(
+        kernel=kernel,
+        point_selection_rule=point_selection_rule_from_config(rule_name),
+        max_centers=max_centers,
+        power_tol=power_tol,
+    ).fit(X, y)
+    collocator = GreKCollocator(
+        generalized_kernel_evaluator=generalized_kernel_evaluator,
+        point_selection_rule=point_selection_rule_from_config(rule_name),
+        model_selection_rule=model.model_selection_rule,
+        max_terms=max_centers,
+        power_tol=power_tol,
+    ).fit(data)
+    retained_state = collocator.retained_state_
+
+    assert collocator.stop_reason_ == model.stop_reason_
+    assert collocator.n_selected_full_ == model.n_selected_full_
+    assert (
+        collocator.history_.records_to_dicts()
+        == model.history_.records_to_dicts()
+    )
+    assert retained_state.n_selected == model.n_selected_
+    np.testing.assert_array_equal(
+        retained_state.selected_candidate_indices,
+        model.retained_state_.selected_candidate_indices,
+    )
+    np.testing.assert_array_equal(
+        retained_state.basis_values,
+        model.retained_state_.basis_values,
+    )
+    np.testing.assert_array_equal(
+        retained_state.newton_coefficients,
+        model.retained_state_.newton_coefficients,
+    )
+    np.testing.assert_array_equal(
+        retained_state.newton_normalizers,
+        model.retained_state_.newton_normalizers,
+    )
+    np.testing.assert_array_equal(
+        retained_state.residual,
+        model.retained_state_.residual,
+    )
+    np.testing.assert_array_equal(
+        retained_state.power_candidates_sq,
+        model.retained_state_.power_candidates_sq,
+    )
+
+    np.testing.assert_array_equal(
+        collocator.selected_representer_coefficients_,
+        model.selected_kernel_coefficients_,
+    )
+    np.testing.assert_array_equal(
+        collocator.selected_condition_indices_,
+        model.retained_state_.selected_candidate_indices,
+    )
+    np.testing.assert_array_equal(
+        collocator.evaluate(ValueFunctional(), X_query),
+        model.predict(X_query),
+    )
+    np.testing.assert_array_equal(
+        collocator.predict(X_query),
+        model.predict(X_query),
+    )

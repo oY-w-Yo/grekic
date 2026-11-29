@@ -1,0 +1,97 @@
+import inspect
+
+import numpy as np
+
+import grekic
+from grekic.collocation import GreKCollocator
+from grekic.greedy import BetaGreedyPointSelectionRule
+from grekic.interpolation import (
+    GreKInterpolator,
+    GreedySolverState,
+    TrainingData,
+    build_training_data,
+)
+from grekic.kernel import GaussianKernel
+
+
+def _solver() -> GreKInterpolator:
+    return GreKInterpolator(
+        kernel=GaussianKernel(gamma=0.8),
+        point_selection_rule=grekic.point_selection_rule_from_config("f_greedy"),
+        max_centers=2,
+    )
+
+
+def test_package_root_matches_canonical_subpackages():
+    assert grekic.GreKInterpolator is GreKInterpolator
+    assert grekic.GreKCollocator is GreKCollocator
+    assert grekic.GreedySolverState is GreedySolverState
+    assert grekic.TrainingData is TrainingData
+    assert grekic.build_training_data is build_training_data
+    assert grekic.GaussianKernel is GaussianKernel
+    assert grekic.BetaGreedyPointSelectionRule is BetaGreedyPointSelectionRule
+
+
+def test_grek_interpolator_constructor_signature():
+    parameters = inspect.signature(GreKInterpolator).parameters
+
+    assert list(parameters) == [
+        "kernel",
+        "point_selection_rule",
+        "max_centers",
+        "model_selection_rule",
+        "power_tol",
+        "residual_tol",
+        "verbose",
+        "report_every",
+        "store_cond",
+    ]
+    assert parameters["power_tol"].default == 1e-14
+    assert parameters["residual_tol"].default == 0.0
+    assert parameters["verbose"].default is False
+    assert parameters["report_every"].default == 10
+    assert parameters["store_cond"].default is False
+
+
+def test_grek_interpolator_fit_and_predict_signatures():
+    assert list(inspect.signature(GreKInterpolator.fit).parameters) == [
+        "self",
+        "X",
+        "y",
+    ]
+    assert list(inspect.signature(GreKInterpolator.predict).parameters) == [
+        "self",
+        "X",
+    ]
+
+
+def test_fitted_interpolator_keeps_public_result_surface():
+    X = np.array([[-1.0], [0.0], [1.0]])
+    y = np.array([-0.5, 1.0, 0.25])
+    solver = _solver()
+
+    returned = solver.fit(X, y)
+
+    assert returned is solver
+    for name in [
+        "is_fitted_",
+        "n_selected_",
+        "n_selected_full_",
+        "retained_iteration_",
+        "stop_reason_",
+        "history_",
+        "retained_state_",
+        "training_data_",
+        "selected_centers_",
+        "selected_kernel_coefficients_",
+        "fit_time_sec",
+    ]:
+        assert hasattr(solver, name), name
+    for method_name in [
+        "fit",
+        "predict",
+        "estimate_cond",
+        "predict_summary",
+        "result_summary",
+    ]:
+        assert callable(getattr(solver, method_name))

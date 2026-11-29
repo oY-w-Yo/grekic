@@ -1,4 +1,4 @@
-"""Newton-basis solver pieces for the rebuilt VKOGA core."""
+"""Greedy kernel interpolation in a Newton basis."""
 
 from __future__ import annotations
 
@@ -9,14 +9,24 @@ from typing import Any, Dict
 import numpy as np
 
 from .data import TrainingData, build_training_data
-from .history import GreedyHistory, GreedyStepRecord
-from .kernels import Kernel
-from .model_selection import (
+from ..greedy.process import (
+    GreedyState,
+    PowerTooSmallError,
+    STOP_ALL_CANDIDATES,
+    STOP_MAX_CENTERS,
+    STOP_POWER_TOO_SMALL,
+    STOP_RESIDUAL_TOO_SMALL,
+    compute_newton_basis_values,
+    run_greedy_process,
+)
+from ..greedy.history import GreedyStepRecord
+from ..kernel.kernels import Kernel
+from ..greedy.model_selection import (
     BaseModelSelectionRule,
     BestScoreModelSelectionRule,
 )
-from .point_selection import BetaGreedyPointSelectionRule
-from .validation import (
+from ..greedy.candidate_selection import BetaGreedyPointSelectionRule
+from ..utils.validation import (
     as_valid_point_matrix,
     validate_index_range,
     validate_positive_int,
@@ -34,7 +44,7 @@ def _json_safe_float(value):
 
 
 @dataclass
-class GreedySolverState:
+class GreedySolverState(GreedyState):
     """State of a partial greedy Newton-basis expansion.
 
     During the fit loop, arrays are preallocated to ``max_centers`` capacity and
@@ -69,22 +79,10 @@ class GreedySolverState:
         consistently faster than C-order for the Newton-basis write-column /
         prefix-projection access pattern.
         """
-        max_centers = validate_positive_int(max_centers, name="max_centers")
-        n_training_points = data.n_training_points
-        initial_power_candidates_sq = kernel.diagonal(data.X_candidates)
-        initial_residual = data.y_candidates
-        return cls(
-            initial_power_candidates_sq=initial_power_candidates_sq,
-            power_candidates_sq=initial_power_candidates_sq.copy(),
-            initial_residual=initial_residual,
-            residual=initial_residual.copy(),
-            basis_values=np.empty(
-                (n_training_points, max_centers), dtype=float, order="F",
-            ),
-            selected_candidate_indices=np.empty((max_centers,), dtype=int),
-            newton_coefficients=np.empty((max_centers,), dtype=float),
-            newton_normalizers=np.empty((max_centers,), dtype=float),
-            n_selected=0,
+        return cls.from_initial_data(
+            targets=data.y_candidates,
+            initial_power_candidates_sq=kernel.diagonal(data.X_candidates),
+            max_centers=max_centers,
         )
 
     # ----- Fit-loop mutation -----
@@ -96,53 +94,13 @@ class GreedySolverState:
         basis_values: np.ndarray,
     ) -> float:
         """Append one Newton basis column; return the Newton coefficient."""
-        k = int(self.n_selected)
-        if k >= self.selected_candidate_indices.shape[0]:
-            raise ValueError("Cannot update state because it is already full.")
-
-        coeff_new = float(self.residual[idx] / normalizer)
-        self.residual -= coeff_new * basis_values
-        self.power_candidates_sq -= basis_values**2
-        np.maximum(self.power_candidates_sq, 0.0, out=self.power_candidates_sq)
-
-        self.basis_values[:, k] = basis_values
-        self.selected_candidate_indices[k] = idx
-        self.newton_coefficients[k] = coeff_new
-        self.newton_normalizers[k] = normalizer
-        self.n_selected = k + 1
-        return coeff_new
+        return super().update(idx, normalizer, basis_values)
 
     # ----- Post-fit construction -----
 
     def slice_prefix(self, n_selected: int) -> "GreedySolverState":
         """Construct a retained prefix state from a full greedy path state."""
-        n_selected = int(n_selected)
-        k_full = int(self.n_selected)
-        if n_selected < 0 or n_selected > k_full:
-            raise ValueError(
-                f"n_selected must be in [0, {k_full}] for this state; got {n_selected}."
-            )
-
-        basis_values = self.basis_values[:, :n_selected].copy()
-        newton_coefficients = self.newton_coefficients[:n_selected].copy()
-
-        residual = self.initial_residual - basis_values @ newton_coefficients
-        power_candidates_sq = (
-            self.initial_power_candidates_sq - np.sum(basis_values**2, axis=1)
-        )
-        power_candidates_sq = np.maximum(power_candidates_sq, 0.0)
-
-        return GreedySolverState(
-            initial_power_candidates_sq=self.initial_power_candidates_sq,
-            power_candidates_sq=power_candidates_sq,
-            initial_residual=self.initial_residual,
-            residual=residual,
-            basis_values=basis_values,
-            selected_candidate_indices=self.selected_candidate_indices[:n_selected].copy(),
-            newton_coefficients=newton_coefficients,
-            newton_normalizers=self.newton_normalizers[:n_selected].copy(),
-            n_selected=int(n_selected),
-        )
+        return super().slice_prefix(n_selected)
 
     # ----- Coefficient conversion -----
 
@@ -157,56 +115,19 @@ class GreedySolverState:
         where ``alpha`` solves ``V_S.T alpha = c``.  ``V_S`` is lower triangular,
         so this uses explicit back substitution on the upper-triangular transpose.
         """
-        n_selected = int(self.selected_candidate_indices.shape[0])
-        if n_selected == 0:
-            return np.empty((0,), dtype=float)
-
-        s_idx = self.selected_candidate_indices
-        selected_basis = np.asarray(
-            self.basis_values[s_idx, :n_selected], dtype=float
-        )
-        coefficients = np.asarray(self.newton_coefficients, dtype=float).reshape(-1)
-        if coefficients.shape[0] != n_selected:
-            raise ValueError(
-                "newton_coefficients length must match selected centers; "
-                f"got {coefficients.shape[0]} and {n_selected}."
-            )
-
-        upper = selected_basis.T
-        alpha = np.empty(n_selected, dtype=float)
-        diag_tol = np.finfo(float).tiny
-        for i in range(n_selected - 1, -1, -1):
-            diag = float(upper[i, i])
-            if not np.isfinite(diag) or abs(diag) <= diag_tol:
-                raise ValueError(
-                    "Cannot convert Newton coefficients to kernel coefficients: "
-                    f"near-zero triangular diagonal at index {i}: {diag!r}."
-                )
-            rhs = float(coefficients[i])
-            if i + 1 < n_selected:
-                rhs -= float(upper[i, i + 1:] @ alpha[i + 1:])
-            alpha[i] = rhs / diag
-        return alpha
+        return self.representer_coefficients()
 
 
 # =============================================================================
-# VKOGARebuilt public solver
+# Public point-value greedy kernel interpolator
 # =============================================================================
-
-# stop_reason values returned by VKOGARebuilt.fit()
-STOP_MAX_CENTERS = "max_centers"
-STOP_ALL_CANDIDATES = "all_candidates_selected"
-STOP_POWER_TOO_SMALL = "power_too_small"
-STOP_RESIDUAL_TOO_SMALL = "residual_too_small"
-
 
 @dataclass
-class VKOGARebuilt:
-    """Minimal public rebuilt VKOGA-style solver.
+class GreKInterpolator:
+    """Greedy kernel interpolator for point-value training data.
 
-    This first public class wires together training data validation,
-    beta-greedy selection, Newton-basis updates, and prediction.  It intentionally
-    does not implement wrapper/PUM/experiment-engine integration.
+    The public wrapper wires together training-data validation, beta-greedy
+    selection, Newton-basis updates, model selection, and prediction.
     """
 
     kernel: Kernel
@@ -290,14 +211,14 @@ class VKOGARebuilt:
     def _require_fitted(self, method_name: str) -> None:
         if not self.is_fitted_:
             raise RuntimeError(
-                f"VKOGARebuilt.{method_name}() called before fit()."
+                f"GreKInterpolator.{method_name}() called before fit()."
             )
 
     def _print_fit_started(self, training_data: TrainingData) -> None:
         if not self.verbose:
             return
         print(
-            "[VKOGARebuilt] started "
+            "[GreKInterpolator] started "
             f"n_training_points={training_data.n_training_points} "
             f"max_centers={self.max_centers} "
             f"point_selection={self.point_selection_rule.rule_name} "
@@ -308,7 +229,7 @@ class VKOGARebuilt:
         if not self.verbose or record.iteration % self.report_every != 0:
             return
         print(
-            "[VKOGARebuilt] progress "
+            "[GreKInterpolator] progress "
             f"iteration={record.iteration}/{self.max_centers} "
             f"selected_candidate_index={record.selected_candidate_index} "
             f"residual_rmse={record.residual_rmse:.6e} "
@@ -321,7 +242,7 @@ class VKOGARebuilt:
             return
         residual_rmse = float(np.sqrt(np.mean(self.retained_state_.residual**2)))
         print(
-            "[VKOGARebuilt] finished "
+            "[GreKInterpolator] finished "
             f"stop_reason={self.stop_reason_} "
             f"n_selected_full={self.n_selected_full_} "
             f"retained_iteration={self.retained_iteration_} "
@@ -342,32 +263,20 @@ class VKOGARebuilt:
             hi=len(state.residual),
             name="selected_candidate_index",
         )
-        normalizer_sq = float(state.power_candidates_sq[idx])
-        normalizer = float(np.sqrt(max(normalizer_sq, 0.0)))
-        if normalizer <= float(self.power_tol):
-            raise ValueError(
-                "Cannot compute new basis values because selected candidate power "
-                f"is too small: sqrt(power_candidates_sq[{idx}])={normalizer:.6e} "
-                f"<= power_tol={float(self.power_tol):.6e}."
-            )
-
         x_selected = data.X_candidates[idx: idx + 1]
-        basis_values_new = self.kernel.eval(data.X_candidates, x_selected)[:, 0]
-
-        # Gram-Schmidt against active prefix: v_new = K(X, x_selected) - V_S @ V_S[idx]
-        k = int(state.n_selected)
-        if k > 0:
-            old_values_at_selected = state.basis_values[idx, :k]
-            basis_values_new = basis_values_new - state.basis_values[:, :k] @ old_values_at_selected
-
-        basis_values_new = basis_values_new / normalizer
-        return idx, normalizer, np.asarray(basis_values_new, dtype=float)
+        raw_column = self.kernel.eval(data.X_candidates, x_selected)[:, 0]
+        return compute_newton_basis_values(
+            state=state,
+            selected_candidate_index=idx,
+            raw_column=raw_column,
+            power_tol=self.power_tol,
+        )
 
     def fit(
         self,
         X,
         y,
-    ) -> "VKOGARebuilt":
+    ) -> "GreKInterpolator":
         """Fit a greedy Newton-basis expansion.
 
         ``X`` contains training points and ``y`` contains the corresponding
@@ -381,79 +290,39 @@ class VKOGARebuilt:
             self.kernel,
             max_centers=min(self.max_centers, training_data.n_training_points),
         )
-        history = GreedyHistory(records=[])
-        stop_reason = STOP_MAX_CENTERS
         self._print_fit_started(training_data)
 
-        # --- 2. Greedy selection loop ---
-        for _iteration in range(self.max_centers):
-            if state.n_selected == training_data.n_training_points:
-                stop_reason = STOP_ALL_CANDIDATES
-                break
-
-            abs_residual = np.abs(state.residual)
-            power_candidates = np.sqrt(np.maximum(state.power_candidates_sq, 0.0))
-            selected_mask = np.zeros(training_data.n_training_points, dtype=bool)
-            selected_mask[
-                state.selected_candidate_indices[: state.n_selected]
-            ] = True
-
-            selection = self.point_selection_rule.select(
-                abs_residual,
-                power_candidates,
-                selected_mask,
-            )
-            try:
-                idx, normalizer, basis_values = self._compute_new_basis_values(
-                    training_data,
-                    state,
-                    selection.candidate_index,
-                )
-            except ValueError as exc:
-                if "too small" not in str(exc):
-                    raise
-                stop_reason = STOP_POWER_TOO_SMALL
-                break
-
-            coeff_new = state.update(idx, normalizer, basis_values)
-            n_selected = int(state.n_selected)
-            residual_rmse = float(np.sqrt(np.mean(state.residual**2)))
-            residual_max = float(np.max(np.abs(state.residual)))
-            power_max = float(
-                np.max(np.sqrt(np.maximum(state.power_candidates_sq, 0.0)))
-            )
-
-            condition_number = None
-            if self.store_cond and self.kernel.is_spd and n_selected <= 2000:
+        def condition_number_provider(process_state, n_selected):
+            if self.store_cond and n_selected <= 2000:
                 centers = training_data.X_candidates[
-                    state.selected_candidate_indices[:n_selected]
+                    process_state.selected_candidate_indices[:n_selected]
                 ]
+                if not self.kernel.is_spd_on(centers):
+                    return None
                 K = self.kernel.eval(centers, centers)
                 K = 0.5 * (K + K.T)
                 eigvals = np.linalg.eigvalsh(K)
-                condition_number = float(eigvals[-1] / eigvals[0])
+                return float(eigvals[-1] / eigvals[0])
+            return None
 
-            record = GreedyStepRecord(
-                iteration=n_selected,
-                n_selected=n_selected,
-                selected_candidate_index=int(selection.candidate_index),
-                selection_rule_name=str(selection.rule_name),
-                selection_score=float(selection.score),
-                selection_log_score=float(selection.log_score),
-                selected_abs_residual=float(selection.abs_residual),
-                selected_power=float(selection.power),
-                normalizer=float(normalizer),
-                coefficient=float(coeff_new),
-                residual_rmse=residual_rmse,
-                residual_max=residual_max,
-                power_max=power_max,
-                condition_number=condition_number,
-            )
-            history.append(record)
-            self._print_fit_progress(record)
-            if self.residual_tol > 0.0 and residual_rmse <= self.residual_tol:
-                stop_reason = STOP_RESIDUAL_TOO_SMALL
-                break
+        # --- 2. Shared greedy selection process ---
+        process_result = run_greedy_process(
+            state=state,
+            n_candidates=training_data.n_training_points,
+            max_steps=self.max_centers,
+            point_selection_rule=self.point_selection_rule,
+            residual_tol=self.residual_tol,
+            basis_builder=lambda selected_index: self._compute_new_basis_values(
+                training_data,
+                state,
+                selected_index,
+            ),
+            condition_number_provider=condition_number_provider,
+            step_observer=self._print_fit_progress,
+        )
+        state = process_result.state
+        history = process_result.history
+        stop_reason = process_result.stop_reason
 
         # --- 3. Model selection & teardown ---
         self.training_data_ = training_data
@@ -538,7 +407,7 @@ class VKOGARebuilt:
         self._require_fitted(method_name="predict_summary")
         if self._predict_wall_time_sec is None:
             raise RuntimeError(
-                "VKOGARebuilt.predict_summary() called before predict()."
+                "GreKInterpolator.predict_summary() called before predict()."
             )
         return {
             "n_points": self._predict_n_points,
@@ -570,14 +439,14 @@ class VKOGARebuilt:
 
         Returns
         -------
-        VKOGARebuilt result_summary structure:
+        GreKInterpolator result_summary structure:
 
         ===================== =================================================
         Key                   Description
         ===================== =================================================
         data                  training data info:
                                 n_training_points, dim
-        solver_type           ``"VKOGARebuilt"``
+        solver_type           ``"GreKInterpolator"``
         config                solver configuration:
                                 max_centers, power_tol, residual_tol,
                                 kernel, point_selection, model_selection
@@ -636,7 +505,7 @@ class VKOGARebuilt:
                 "n_training_points": int(self.training_data_.n_training_points),
                 "dim": int(self.training_data_.dim),
             },
-            "solver_type": "VKOGARebuilt",
+            "solver_type": "GreKInterpolator",
             "config": {
                 "max_centers": int(self.max_centers),
                 "power_tol": _json_safe_float(self.power_tol),

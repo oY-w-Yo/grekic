@@ -1,17 +1,36 @@
-from .distances import pairwise_distance, pairwise_euclidean_distance
-from .data import (
+from .utils.distances import pairwise_distance, pairwise_euclidean_distance
+from .kernel.differentiation import (
+    AnalyticDifferentiableFunction,
+    DerivativeUnavailableError,
+    DifferentiableFunction,
+    ProductDifferentiableFunction,
+    product_function,
+)
+from .collocation.data import (
+    CollocationCondition,
+    CollocationData,
+    FunctionalConditions,
+    FunctionalTerm,
+    LaplacianFunctional,
+    LinearCombinationFunctional,
+    LinearFunctional,
+    ValueFunctional,
+    second_order_elliptic_functional,
+)
+from .interpolation.data import (
     TrainingData,
     build_training_data,
 )
-from .validation import (
+from .utils.validation import (
     as_valid_point_matrix,
     validate_index_range,
     validate_nonnegative_float,
     validate_positive_int,
 )
-from .kernels import (
+from .kernel.kernels import (
     GaussianKernel,
     Kernel,
+    KernelDifferentiableFunction,
     Matern32Kernel,
     Matern52Kernel,
     MaternKernel,
@@ -19,32 +38,55 @@ from .kernels import (
     RBFKernel,
     kernel_from_config,
 )
-from .history import GreedyHistory, GreedyStepRecord
-from .point_selection import (
+from .kernel.weighted_kernel import MultiplicativelyWeightedKernel
+from .greedy.history import GreedyHistory, GreedyStepRecord
+from .collocation.generalized_kernel import GeneralizedKernelEvaluator
+from .collocation.functional_registry import (
+    FunctionalPairRegistry,
+    create_default_functional_pair_registry,
+)
+from .collocation.collocator import GreKCollocator
+from .greedy.candidate_selection import (
     BetaGreedyPointSelectionRule,
     PointSelectionResult,
     point_selection_rule_from_config,
 )
-from .model_selection import (
+from .greedy.model_selection import (
     BestScoreModelSelectionRule,
     KeepLastModelSelectionRule,
     ModelSelectionResult,
     model_selection_rule_from_config,
 )
-from .solver import (
+from .interpolation.interpolator import (
+    GreKInterpolator,
     GreedySolverState,
-    VKOGARebuilt,
 )
 
 __all__ = [
     "GaussianKernel",
+    "AnalyticDifferentiableFunction",
+    "CollocationCondition",
+    "CollocationData",
     "TrainingData",
     "GreedyHistory",
+    "GreKInterpolator",
+    "GreKCollocator",
+    "FunctionalConditions",
+    "FunctionalTerm",
+    "GeneralizedKernelEvaluator",
+    "FunctionalPairRegistry",
+    "DerivativeUnavailableError",
+    "DifferentiableFunction",
     "GreedyStepRecord",
     "Kernel",
+    "KernelDifferentiableFunction",
+    "LaplacianFunctional",
+    "LinearCombinationFunctional",
+    "LinearFunctional",
     "Matern32Kernel",
     "Matern52Kernel",
     "MaternKernel",
+    "MultiplicativelyWeightedKernel",
     "PolynomialKernel",
     "RBFKernel",
     "BetaGreedyPointSelectionRule",
@@ -52,8 +94,10 @@ __all__ = [
     "KeepLastModelSelectionRule",
     "ModelSelectionResult",
     "PointSelectionResult",
+    "ProductDifferentiableFunction",
     "GreedySolverState",
-    "VKOGARebuilt",
+    "ValueFunctional",
+    "create_default_functional_pair_registry",
     "kernel_from_config",
     "as_valid_point_matrix",
     "build_training_data",
@@ -61,6 +105,8 @@ __all__ = [
     "pairwise_distance",
     "pairwise_euclidean_distance",
     "point_selection_rule_from_config",
+    "product_function",
+    "second_order_elliptic_functional",
     "validate_index_range",
     "validate_nonnegative_float",
     "validate_positive_int",

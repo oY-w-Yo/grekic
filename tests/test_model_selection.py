@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from vkoga2.model_selection import (
+from grekic.greedy import (
     BestScoreModelSelectionRule,
     KeepLastModelSelectionRule,
     ModelSelectionResult,

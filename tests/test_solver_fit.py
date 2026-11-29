@@ -4,11 +4,9 @@ import pickle
 import numpy as np
 import pytest
 
-from vkoga2.kernels import GaussianKernel
-from vkoga2.model_selection import BestScoreModelSelectionRule
-from vkoga2.point_selection import point_selection_rule_from_config
-from vkoga2.solver import (
-    VKOGARebuilt,
+from grekic import GaussianKernel, GreKInterpolator, point_selection_rule_from_config
+from grekic.greedy import BestScoreModelSelectionRule
+from grekic.greedy.process import (
     STOP_ALL_CANDIDATES,
     STOP_MAX_CENTERS,
     STOP_RESIDUAL_TOO_SMALL,
@@ -20,7 +18,7 @@ def _make_solver(max_centers, *, gamma=1.0, model_selection_rule=None, **extra_k
     if model_selection_rule is not None:
         kwargs["model_selection_rule"] = model_selection_rule
     kwargs.update(extra_kwargs)
-    return VKOGARebuilt(
+    return GreKInterpolator(
         kernel=GaussianKernel(gamma=gamma),
         point_selection_rule=point_selection_rule_from_config("f_greedy"),
         max_centers=max_centers,
@@ -70,18 +68,18 @@ def test_verbose_true_reports_started_progress_and_finished(capsys):
     solver.fit(X, y)
 
     out = capsys.readouterr().out
-    assert "[VKOGARebuilt] started" in out
+    assert "[GreKInterpolator] started" in out
     assert "n_training_points=3" in out
     assert "max_centers=2" in out
     assert "point_selection=f_greedy" in out
     assert "model_selection=keep_best_rmax" in out
-    assert "[VKOGARebuilt] progress iteration=1/2" in out
-    assert "[VKOGARebuilt] progress iteration=2/2" in out
+    assert "[GreKInterpolator] progress iteration=1/2" in out
+    assert "[GreKInterpolator] progress iteration=2/2" in out
     assert "selected_candidate_index=" in out
     assert "residual_rmse=" in out
     assert "residual_max=" in out
     assert "power_max=" in out
-    assert "[VKOGARebuilt] finished" in out
+    assert "[GreKInterpolator] finished" in out
     assert "stop_reason=max_centers" in out
     assert "n_selected_full=2" in out
     assert "retained_iteration=2" in out
@@ -278,7 +276,7 @@ def test_result_summary_is_json_safe_and_deduplicated():
         "training_history",
     ]
     assert summary["data"] == {"n_training_points": 3, "dim": 1}
-    assert summary["solver_type"] == "VKOGARebuilt"
+    assert summary["solver_type"] == "GreKInterpolator"
     assert summary["config"]["max_centers"] == 2
     assert summary["config"]["kernel"]["kernel_type"] == "gaussian"
     assert summary["config"]["point_selection"]["rule_name"] == "f_greedy"

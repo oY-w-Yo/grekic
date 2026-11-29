@@ -1,4 +1,4 @@
-"""Training data packaging for the rebuilt VKOGA core."""
+"""Training data for greedy kernel interpolation."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Any, Dict
 
 import numpy as np
 
-from .validation import _as_1d_finite_array, _as_valid_finite_point_matrix
+from ..utils.validation import _as_1d_finite_array, _as_valid_finite_point_matrix
 
 
 @dataclass(frozen=True)

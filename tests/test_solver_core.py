@@ -1,14 +1,13 @@
 import numpy as np
 import pytest
 
-from vkoga2.data import build_training_data
-from vkoga2.kernels import GaussianKernel
-from vkoga2.solver import GreedySolverState, VKOGARebuilt
-from vkoga2.point_selection import point_selection_rule_from_config
+from grekic import GaussianKernel, GreKInterpolator, build_training_data
+from grekic.greedy import point_selection_rule_from_config
+from grekic.interpolation import GreedySolverState
 
 
 def _solver(kernel, max_centers, power_tol=1e-14):
-    return VKOGARebuilt(
+    return GreKInterpolator(
         kernel=kernel,
         point_selection_rule=point_selection_rule_from_config("f_greedy"),
         max_centers=max_centers,

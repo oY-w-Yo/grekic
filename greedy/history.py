@@ -1,4 +1,4 @@
-"""Scalar history records for rebuilt VKOGA greedy paths."""
+"""Scalar history records for greedy kernel paths."""
 
 from __future__ import annotations
 
