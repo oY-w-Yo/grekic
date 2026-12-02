@@ -9,9 +9,12 @@ from grekic.collocation import (
     FunctionalConditions,
     LaplacianFunctional,
     ValueFunctional,
+    neumann_functional,
+    robin_functional,
+    second_order_elliptic_functional,
 )
 from grekic.collocation import GeneralizedKernelEvaluator, GreKCollocator
-from grekic import GaussianKernel, point_selection_rule_from_config
+from grekic import GaussianKernel, Matern52Kernel, point_selection_rule_from_config
 from grekic.greedy import KeepLastModelSelectionRule
 
 
@@ -51,13 +54,15 @@ def test_fit_returns_self_and_exposes_canonical_selected_model():
     returned = collocator.fit(data)
 
     assert returned is collocator
-    assert collocator.collocation_data_ is data
     assert collocator.is_fitted_ is True
     assert collocator.n_selected_ == len(collocator.selected_condition_indices_)
     assert collocator.n_selected_ == len(
         collocator.selected_representer_coefficients_
     )
     assert not hasattr(collocator, "selected_conditions_")
+    for attr in ("collocation_data_", "retained_state_", "condition_scales_"):
+        with pytest.raises(RuntimeError, match="requires retain_fit_state=True"):
+            getattr(collocator, attr)
 
 
 def test_selected_result_arrays_are_returned_as_copies():
@@ -181,6 +186,7 @@ def test_condition_normalization_gives_unit_initial_power_and_same_solution():
     normalized = GreKCollocator(
         **options,
         normalize_conditions=True,
+        retain_fit_state=True,
     ).fit(data)
 
     expected_scales = np.sqrt(
@@ -263,4 +269,174 @@ def test_result_summary_reports_group_selection_and_normalization():
     }
     assert len(summary["model"]["selected_condition_names"]) == data.n_conditions
     assert summary["model"]["condition_scales"]["count"] == data.n_conditions
+    assert "values" not in summary["model"]["condition_scales"]
+    assert "values" in summary["model"]["selected_condition_scales"]
+    assert summary["config"]["retain_fit_state"] is False
     assert len(summary["training_history"]) == collocator.n_selected_full_
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        GaussianKernel(gamma=1.5),
+        Matern52Kernel(gamma=2.0),
+    ],
+)
+@pytest.mark.parametrize("bc_mode", ["mixed_dirichlet_neumann", "pure_robin", "mixed_dirichlet_robin"])
+def test_2d_elliptic_bvp_with_neumann_and_robin_bcs(kernel, bc_mode):
+    # Exact solution: u(x, y) = sin(pi x) * cos(pi y / 2) + 0.2 * x^2
+    def u_exact(pts):
+        x, y = pts[:, 0], pts[:, 1]
+        return np.sin(np.pi * x) * np.cos(0.5 * np.pi * y) + 0.2 * x * x
+
+    def grad_u_exact(pts):
+        x, y = pts[:, 0], pts[:, 1]
+        ux = np.pi * np.cos(np.pi * x) * np.cos(0.5 * np.pi * y) + 0.4 * x
+        uy = -0.5 * np.pi * np.sin(np.pi * x) * np.sin(0.5 * np.pi * y)
+        return np.column_stack((ux, uy))
+
+    def op_u_exact(pts):
+        # (-Delta + 1.5 I) u
+        x, y = pts[:, 0], pts[:, 1]
+        lap = -1.25 * (np.pi**2) * np.sin(np.pi * x) * np.cos(0.5 * np.pi * y) + 0.4
+        return -lap + 1.5 * u_exact(pts)
+
+    ax = np.linspace(0.0, 1.0, 13)[1:-1]
+    xx, yy = np.meshgrid(ax, ax, indexing="ij")
+    X_int = np.column_stack((xx.ravel(), yy.ravel()))
+
+    b_ax = np.linspace(0.0, 1.0, 13)[1:-1]
+    X_left = np.column_stack((np.zeros_like(b_ax), b_ax))
+    X_right = np.column_stack((np.ones_like(b_ax), b_ax))
+    X_bottom = np.column_stack((b_ax, np.zeros_like(b_ax)))
+    X_top = np.column_stack((b_ax, np.ones_like(b_ax)))
+    N_left = np.tile([-1.0, 0.0], (len(X_left), 1))
+    N_right = np.tile([1.0, 0.0], (len(X_right), 1))
+    N_bottom = np.tile([0.0, -1.0], (len(X_bottom), 1))
+    N_top = np.tile([0.0, 1.0], (len(X_top), 1))
+
+    op = second_order_elliptic_functional(diffusion=1.0, reaction=1.5)
+    groups = [
+        FunctionalConditions("interior", X_int, op_u_exact(X_int), op),
+    ]
+
+    if bc_mode == "mixed_dirichlet_neumann":
+        X_dir = np.vstack((X_left, X_bottom))
+        X_neu = np.vstack((X_right, X_top))
+        N_neu = np.vstack((N_right, N_top))
+        groups.append(FunctionalConditions("dirichlet", X_dir, u_exact(X_dir), ValueFunctional()))
+        groups.append(
+            FunctionalConditions(
+                "neumann",
+                X_neu,
+                np.sum(N_neu * grad_u_exact(X_neu), axis=1),
+                neumann_functional(N_neu),
+            )
+        )
+    elif bc_mode == "pure_robin":
+        X_rob = np.vstack((X_left, X_right, X_bottom, X_top))
+        N_rob = np.vstack((N_left, N_right, N_bottom, N_top))
+        alpha, beta = 2.0, 1.0
+        targets_rob = alpha * u_exact(X_rob) + beta * np.sum(N_rob * grad_u_exact(X_rob), axis=1)
+        groups.append(
+            FunctionalConditions(
+                "robin",
+                X_rob,
+                targets_rob,
+                robin_functional(N_rob, alpha=alpha, beta=beta),
+            )
+        )
+    else:
+        X_dir = np.vstack((X_left, X_right))
+        X_rob = np.vstack((X_bottom, X_top))
+        N_rob = np.vstack((N_bottom, N_top))
+        alpha, beta = 1.5, 0.75
+        targets_rob = alpha * u_exact(X_rob) + beta * np.sum(N_rob * grad_u_exact(X_rob), axis=1)
+        groups.append(FunctionalConditions("dirichlet", X_dir, u_exact(X_dir), ValueFunctional()))
+        groups.append(
+            FunctionalConditions(
+                "robin",
+                X_rob,
+                targets_rob,
+                robin_functional(N_rob, alpha=alpha, beta=beta),
+            )
+        )
+
+    data = CollocationData(tuple(groups))
+    collocator = GreKCollocator(
+        generalized_kernel_evaluator=GeneralizedKernelEvaluator(kernel),
+        point_selection_rule=point_selection_rule_from_config("f_greedy"),
+        max_terms=data.n_conditions,
+        model_selection_rule=KeepLastModelSelectionRule(),
+        normalize_conditions=True,
+        power_tol=1e-12,
+        residual_tol=1e-10,
+    ).fit(data)
+
+    test_pts = np.array([[0.25, 0.25], [0.5, 0.5], [0.75, 0.25], [0.3, 0.7]])
+    pred = collocator.predict(test_pts)
+    tol = 1e-4 if isinstance(kernel, GaussianKernel) else 5e-3
+    np.testing.assert_allclose(pred, u_exact(test_pts), rtol=0.0, atol=tol)
+
+    # Also verify grouped evaluate() on Neumann & elliptic functionals
+    n_test = np.array([[1.0, 0.0], [0.0, 1.0], [-0.6, 0.8], [0.5, -0.5]])
+    neu_pred = collocator.evaluate(neumann_functional(n_test), test_pts)
+    neu_exact = np.sum(n_test * grad_u_exact(test_pts), axis=1)
+    np.testing.assert_allclose(neu_pred, neu_exact, rtol=0.0, atol=5e-2 if isinstance(kernel, Matern52Kernel) else 2e-3)
+
+
+def test_collocator_predict_summary_and_pickle_modes():
+    import pickle
+
+    X_int = np.array([[0.25, 0.25], [0.5, 0.5], [0.75, 0.75]])
+    X_bc = np.array([[0.0, 0.5], [1.0, 0.5]])
+    normals = np.array([[-1.0, 0.0], [1.0, 0.0]])
+    data = CollocationData((
+        FunctionalConditions(
+            "interior",
+            X_int,
+            np.array([1.0, 2.0, 1.5]),
+            second_order_elliptic_functional(1.0, 0.5),
+        ),
+        FunctionalConditions(
+            "robin",
+            X_bc,
+            np.array([0.2, -0.3]),
+            robin_functional(normals, alpha=1.0, beta=0.5),
+        ),
+    ))
+    solver = GreKCollocator(
+        generalized_kernel_evaluator=GeneralizedKernelEvaluator(GaussianKernel(gamma=1.0)),
+        point_selection_rule=point_selection_rule_from_config("f_greedy"),
+        max_terms=data.n_conditions,
+        model_selection_rule=KeepLastModelSelectionRule(),
+        normalize_conditions=True,
+        retain_fit_state=True,
+    ).fit(data)
+
+    X_query = np.array([[0.3, 0.4], [0.6, 0.7]])
+    pred_ref = solver.predict(X_query)
+    p_sum = solver.predict_summary()
+    assert p_sum["n_points"] == 2
+    assert p_sum["n_selected_conditions"] == solver.n_selected_
+    assert p_sum["predict_wall_time_sec"] >= 0.0
+    json.dumps(p_sum, allow_nan=False)
+
+    op = second_order_elliptic_functional(1.0, 0.5)
+    op_ref = solver.evaluate(op, X_query)
+
+    # Default pickle: compact evaluation-only state
+    restored_default = pickle.loads(pickle.dumps(solver))
+    assert not hasattr(restored_default, "_retained_state")
+    assert not hasattr(restored_default, "_collocation_data")
+    assert not hasattr(restored_default, "history_")
+    np.testing.assert_allclose(restored_default.predict(X_query), pred_ref, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(restored_default.evaluate(op, X_query), op_ref, rtol=1e-14, atol=1e-14)
+
+    # Full pickle: preserves retained_state_, collocation_data_, history_
+    solver._pickle_mode = "full"
+    restored_full = pickle.loads(pickle.dumps(solver))
+    assert restored_full.collocation_data_.n_conditions == data.n_conditions
+    assert restored_full.retained_state_.basis_values.shape[1] == restored_full.n_selected_
+    json.dumps(restored_full.result_summary(), allow_nan=False)
+    np.testing.assert_allclose(restored_full.predict(X_query), pred_ref, rtol=1e-14, atol=1e-14)

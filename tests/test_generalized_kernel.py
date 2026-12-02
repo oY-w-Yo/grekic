@@ -3,6 +3,7 @@ import pytest
 
 from grekic import (
     CollocationData,
+    DirectionalDerivativeFunctional,
     FunctionalConditions,
     FunctionalPairRegistry,
     FunctionalTerm,
@@ -12,8 +13,10 @@ from grekic import (
     LaplacianFunctional,
     LinearCombinationFunctional,
     LinearFunctional,
+    Matern52Kernel,
     ValueFunctional,
     point_selection_rule_from_config,
+    robin_functional,
     second_order_elliptic_functional,
 )
 
@@ -341,7 +344,61 @@ def test_constant_elliptic_diagonal_uses_full_functional_pairing():
     X = np.array([[-0.6], [-0.1], [0.5], [0.9]])
     elliptic = second_order_elliptic_functional(1.5, 0.25)
 
-    np.testing.assert_array_equal(
+    np.testing.assert_allclose(
         generalized_kernel_evaluator.diagonal(elliptic, X),
         np.diag(generalized_kernel_evaluator.evaluate(elliptic, X, elliptic, X)),
+        rtol=1e-15,
+        atol=1e-14,
+    )
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        GaussianKernel(gamma=1.2),
+        Matern52Kernel(gamma=1.6),
+    ],
+)
+def test_vectorized_diagonals_and_shared_combinations_match_reference(kernel):
+    evaluator = GeneralizedKernelEvaluator(kernel)
+    X = np.array([[-0.6, 0.2], [0.1, -0.4], [0.7, 0.5]])
+    Y = np.array([[-0.3, -0.2], [0.5, 0.8]])
+    A = np.array([[1.0, 0.0], [0.6, -0.8], [0.0, 2.0]])
+    B = np.array([[0.0, 1.0], [-1.0, 1.0]])
+
+    val = ValueFunctional()
+    lap = LaplacianFunctional()
+    d_x = DirectionalDerivativeFunctional(A)
+    elliptic = second_order_elliptic_functional(1.3, 0.7)
+    rob_x = robin_functional(A, alpha=2.0, beta=0.5)
+    rob_y = robin_functional(B, alpha=1.2, beta=-0.8)
+
+    for func in (val, lap, d_x, elliptic, rob_x):
+        pts = X
+        diag = evaluator.diagonal(func, pts)
+        mat_diag = np.diag(evaluator.evaluate(func, pts, func, pts))
+        np.testing.assert_allclose(diag, mat_diag, rtol=1e-13, atol=1e-13)
+
+    # Verify shared RBF combination against explicit term-by-term expansion
+    expected_rob_ell = (
+        2.0 * evaluator.evaluate(val, X, elliptic, Y)
+        + 0.5 * evaluator.evaluate(d_x, X, elliptic, Y)
+    )
+    np.testing.assert_allclose(
+        evaluator.evaluate(rob_x, X, elliptic, Y),
+        expected_rob_ell,
+        rtol=1e-13,
+        atol=1e-13,
+    )
+    expected_rob_rob = (
+        2.0 * 1.2 * evaluator.evaluate(val, X, val, Y)
+        + 2.0 * (-0.8) * evaluator.evaluate(val, X, DirectionalDerivativeFunctional(B), Y)
+        + 0.5 * 1.2 * evaluator.evaluate(d_x, X, val, Y)
+        + 0.5 * (-0.8) * evaluator.evaluate(d_x, X, DirectionalDerivativeFunctional(B), Y)
+    )
+    np.testing.assert_allclose(
+        evaluator.evaluate(rob_x, X, rob_y, Y),
+        expected_rob_rob,
+        rtol=1e-13,
+        atol=1e-13,
     )

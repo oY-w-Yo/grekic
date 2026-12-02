@@ -6,7 +6,12 @@ from collections.abc import Callable
 
 import numpy as np
 
-from .data import LaplacianFunctional, LinearFunctional, ValueFunctional
+from .data import (
+    DirectionalDerivativeFunctional,
+    LaplacianFunctional,
+    LinearFunctional,
+    ValueFunctional,
+)
 from ..kernel.kernels import Kernel
 
 
@@ -170,6 +175,87 @@ def _evaluate_laplacian_laplacian(
     return kernel.bilaplacian(row_points, column_points)
 
 
+def _evaluate_directional_value(
+    kernel: Kernel,
+    row_functional: LinearFunctional,
+    row_points: np.ndarray,
+    column_functional: LinearFunctional,
+    column_points: np.ndarray,
+) -> np.ndarray:
+    del column_functional
+    assert isinstance(row_functional, DirectionalDerivativeFunctional)
+    return kernel.directional_derivative_wrt_first(
+        row_points,
+        column_points,
+        row_functional.directions,
+    )
+
+
+def _evaluate_value_directional(
+    kernel: Kernel,
+    row_functional: LinearFunctional,
+    row_points: np.ndarray,
+    column_functional: LinearFunctional,
+    column_points: np.ndarray,
+) -> np.ndarray:
+    del row_functional
+    assert isinstance(column_functional, DirectionalDerivativeFunctional)
+    return kernel.directional_derivative_wrt_second(
+        row_points,
+        column_points,
+        column_functional.directions,
+    )
+
+
+def _evaluate_directional_directional(
+    kernel: Kernel,
+    row_functional: LinearFunctional,
+    row_points: np.ndarray,
+    column_functional: LinearFunctional,
+    column_points: np.ndarray,
+) -> np.ndarray:
+    assert isinstance(row_functional, DirectionalDerivativeFunctional)
+    assert isinstance(column_functional, DirectionalDerivativeFunctional)
+    return kernel.directional_second_derivative(
+        row_points,
+        column_points,
+        row_functional.directions,
+        column_functional.directions,
+    )
+
+
+def _evaluate_laplacian_directional(
+    kernel: Kernel,
+    row_functional: LinearFunctional,
+    row_points: np.ndarray,
+    column_functional: LinearFunctional,
+    column_points: np.ndarray,
+) -> np.ndarray:
+    del row_functional
+    assert isinstance(column_functional, DirectionalDerivativeFunctional)
+    return kernel.laplacian_directional_derivative(
+        row_points,
+        column_points,
+        column_functional.directions,
+    )
+
+
+def _evaluate_directional_laplacian(
+    kernel: Kernel,
+    row_functional: LinearFunctional,
+    row_points: np.ndarray,
+    column_functional: LinearFunctional,
+    column_points: np.ndarray,
+) -> np.ndarray:
+    del column_functional
+    assert isinstance(row_functional, DirectionalDerivativeFunctional)
+    return kernel.directional_derivative_laplacian(
+        row_points,
+        column_points,
+        row_functional.directions,
+    )
+
+
 def _diagonal_value_value(
     kernel: Kernel,
     row_functional: LinearFunctional,
@@ -178,6 +264,95 @@ def _diagonal_value_value(
 ) -> np.ndarray:
     del row_functional, column_functional
     return kernel.diagonal(points)
+
+
+def _diagonal_laplacian_value(
+    kernel: Kernel,
+    row_functional: LinearFunctional,
+    column_functional: LinearFunctional,
+    points: np.ndarray,
+) -> np.ndarray:
+    del row_functional, column_functional
+    return kernel.diagonal_laplacian_wrt_first(points)
+
+
+def _diagonal_value_laplacian(
+    kernel: Kernel,
+    row_functional: LinearFunctional,
+    column_functional: LinearFunctional,
+    points: np.ndarray,
+) -> np.ndarray:
+    del row_functional, column_functional
+    return kernel.diagonal_laplacian_wrt_second(points)
+
+
+def _diagonal_laplacian_laplacian(
+    kernel: Kernel,
+    row_functional: LinearFunctional,
+    column_functional: LinearFunctional,
+    points: np.ndarray,
+) -> np.ndarray:
+    del row_functional, column_functional
+    return kernel.diagonal_bilaplacian(points)
+
+
+def _diagonal_directional_value(
+    kernel: Kernel,
+    row_functional: LinearFunctional,
+    column_functional: LinearFunctional,
+    points: np.ndarray,
+) -> np.ndarray:
+    del column_functional
+    assert isinstance(row_functional, DirectionalDerivativeFunctional)
+    return kernel.diagonal_directional_wrt_first(points, row_functional.directions)
+
+
+def _diagonal_value_directional(
+    kernel: Kernel,
+    row_functional: LinearFunctional,
+    column_functional: LinearFunctional,
+    points: np.ndarray,
+) -> np.ndarray:
+    del row_functional
+    assert isinstance(column_functional, DirectionalDerivativeFunctional)
+    return kernel.diagonal_directional_wrt_second(points, column_functional.directions)
+
+
+def _diagonal_directional_directional(
+    kernel: Kernel,
+    row_functional: LinearFunctional,
+    column_functional: LinearFunctional,
+    points: np.ndarray,
+) -> np.ndarray:
+    assert isinstance(row_functional, DirectionalDerivativeFunctional)
+    assert isinstance(column_functional, DirectionalDerivativeFunctional)
+    return kernel.diagonal_directional_second(
+        points,
+        row_functional.directions,
+        column_functional.directions,
+    )
+
+
+def _diagonal_laplacian_directional(
+    kernel: Kernel,
+    row_functional: LinearFunctional,
+    column_functional: LinearFunctional,
+    points: np.ndarray,
+) -> np.ndarray:
+    del row_functional
+    assert isinstance(column_functional, DirectionalDerivativeFunctional)
+    return kernel.diagonal_laplacian_directional(points, column_functional.directions)
+
+
+def _diagonal_directional_laplacian(
+    kernel: Kernel,
+    row_functional: LinearFunctional,
+    column_functional: LinearFunctional,
+    points: np.ndarray,
+) -> np.ndarray:
+    del column_functional
+    assert isinstance(row_functional, DirectionalDerivativeFunctional)
+    return kernel.diagonal_directional_laplacian(points, row_functional.directions)
 
 
 def create_default_functional_pair_registry() -> FunctionalPairRegistry:
@@ -193,15 +368,48 @@ def create_default_functional_pair_registry() -> FunctionalPairRegistry:
         LaplacianFunctional,
         ValueFunctional,
         _evaluate_laplacian_value,
+        diagonal_evaluator=_diagonal_laplacian_value,
     )
     registry.register(
         ValueFunctional,
         LaplacianFunctional,
         _evaluate_value_laplacian,
+        diagonal_evaluator=_diagonal_value_laplacian,
     )
     registry.register(
         LaplacianFunctional,
         LaplacianFunctional,
         _evaluate_laplacian_laplacian,
+        diagonal_evaluator=_diagonal_laplacian_laplacian,
+    )
+    registry.register(
+        DirectionalDerivativeFunctional,
+        ValueFunctional,
+        _evaluate_directional_value,
+        diagonal_evaluator=_diagonal_directional_value,
+    )
+    registry.register(
+        ValueFunctional,
+        DirectionalDerivativeFunctional,
+        _evaluate_value_directional,
+        diagonal_evaluator=_diagonal_value_directional,
+    )
+    registry.register(
+        DirectionalDerivativeFunctional,
+        DirectionalDerivativeFunctional,
+        _evaluate_directional_directional,
+        diagonal_evaluator=_diagonal_directional_directional,
+    )
+    registry.register(
+        LaplacianFunctional,
+        DirectionalDerivativeFunctional,
+        _evaluate_laplacian_directional,
+        diagonal_evaluator=_diagonal_laplacian_directional,
+    )
+    registry.register(
+        DirectionalDerivativeFunctional,
+        LaplacianFunctional,
+        _evaluate_directional_laplacian,
+        diagonal_evaluator=_diagonal_directional_laplacian,
     )
     return registry

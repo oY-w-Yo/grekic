@@ -8,16 +8,61 @@ import numpy as np
 
 from .data import (
     CollocationData,
+    DirectionalDerivativeFunctional,
     FunctionalConditions,
+    LaplacianFunctional,
     LinearCombinationFunctional,
     LinearFunctional,
+    ValueFunctional,
 )
 from .functional_registry import (
     FunctionalPairRegistry,
+    _evaluate_directional_directional,
+    _evaluate_directional_laplacian,
+    _evaluate_directional_value,
+    _evaluate_laplacian_directional,
+    _evaluate_laplacian_laplacian,
+    _evaluate_laplacian_value,
+    _evaluate_value_directional,
+    _evaluate_value_laplacian,
+    _evaluate_value_value,
     create_default_functional_pair_registry,
 )
-from ..kernel.kernels import Kernel
+from ..kernel.kernels import Kernel, RBFKernel
+from ..utils.distances import pairwise_squared_euclidean_distance
 from ..utils.validation import _as_valid_finite_point_matrix, validate_index_range
+
+
+_PRIMITIVE_PAIR_ORDER = {
+    ValueFunctional: 0,
+    DirectionalDerivativeFunctional: 1,
+    LaplacianFunctional: 2,
+}
+_BUILTIN_PAIR_EVALUATORS = {
+    (ValueFunctional, ValueFunctional): _evaluate_value_value,
+    (LaplacianFunctional, ValueFunctional): _evaluate_laplacian_value,
+    (ValueFunctional, LaplacianFunctional): _evaluate_value_laplacian,
+    (LaplacianFunctional, LaplacianFunctional): _evaluate_laplacian_laplacian,
+    (DirectionalDerivativeFunctional, ValueFunctional): _evaluate_directional_value,
+    (ValueFunctional, DirectionalDerivativeFunctional): _evaluate_value_directional,
+    (DirectionalDerivativeFunctional, DirectionalDerivativeFunctional): _evaluate_directional_directional,
+    (LaplacianFunctional, DirectionalDerivativeFunctional): _evaluate_laplacian_directional,
+    (DirectionalDerivativeFunctional, LaplacianFunctional): _evaluate_directional_laplacian,
+}
+
+
+def _flatten_functional_terms(
+    functional: LinearFunctional,
+    scale: float = 1.0,
+) -> list[tuple[float, LinearFunctional]]:
+    if isinstance(functional, LinearCombinationFunctional):
+        terms: list[tuple[float, LinearFunctional]] = []
+        for term in functional.terms:
+            coeff = scale * term.coefficient
+            if coeff != 0.0:
+                terms.extend(_flatten_functional_terms(term.functional, coeff))
+        return terms
+    return [(scale, functional)] if scale != 0.0 else []
 
 
 @dataclass(frozen=True)
@@ -63,6 +108,109 @@ class GeneralizedKernelEvaluator:
         column_functional.validate_collocation_points(Y)
         return self._evaluate_validated(row_functional, X, column_functional, Y)
 
+    def _try_evaluate_rbf_combination(
+        self,
+        row_functional: LinearFunctional,
+        row_points: np.ndarray,
+        column_functional: LinearFunctional,
+        column_points: np.ndarray,
+    ) -> np.ndarray | None:
+        """Evaluate combined primitive pairs on an RBFKernel with one distance pass."""
+        if not isinstance(self.kernel, RBFKernel):
+            return None
+        row_terms = _flatten_functional_terms(row_functional)
+        col_terms = _flatten_functional_terms(column_functional)
+        if not row_terms or not col_terms:
+            return np.zeros((len(row_points), len(column_points)), dtype=float)
+
+        max_row_order = 0
+        max_col_order = 0
+        for _, rf in row_terms:
+            order = _PRIMITIVE_PAIR_ORDER.get(type(rf))
+            if order is None:
+                return None
+            if order > max_row_order:
+                max_row_order = order
+        for _, cf in col_terms:
+            order = _PRIMITIVE_PAIR_ORDER.get(type(cf))
+            if order is None:
+                return None
+            if order > max_col_order:
+                max_col_order = order
+
+        for _, rf in row_terms:
+            for _, cf in col_terms:
+                expected_fn = _BUILTIN_PAIR_EVALUATORS.get((type(rf), type(cf)))
+                if expected_fn is None or self.pair_registry.resolve(rf, cf) is not expected_fn:
+                    return None
+
+        r_sq = pairwise_squared_euclidean_distance(row_points, column_points)
+        try:
+            derivs = self.kernel._radial_derivatives(
+                r_sq,
+                max_order=max_row_order + max_col_order,
+            )
+        except NotImplementedError:
+            return None
+
+        d = row_points.shape[1]
+        result = np.zeros((len(row_points), len(column_points)), dtype=float)
+        a_dot_diff_cache: dict[int, np.ndarray] = {}
+        b_dot_diff_cache: dict[int, np.ndarray] = {}
+
+        def get_a_dot_diff(rf: DirectionalDerivativeFunctional) -> np.ndarray:
+            key = id(rf)
+            cached = a_dot_diff_cache.get(key)
+            if cached is None:
+                A = rf.directions
+                cached = np.sum(A * row_points, axis=1, keepdims=True) - A @ column_points.T
+                a_dot_diff_cache[key] = cached
+            return cached
+
+        def get_b_dot_diff(cf: DirectionalDerivativeFunctional) -> np.ndarray:
+            key = id(cf)
+            cached = b_dot_diff_cache.get(key)
+            if cached is None:
+                B = cf.directions
+                cached = row_points @ B.T - np.sum(B * column_points, axis=1)
+                b_dot_diff_cache[key] = cached
+            return cached
+
+        for cr, rf in row_terms:
+            for cc, cf in col_terms:
+                w = cr * cc
+                if isinstance(rf, ValueFunctional) and isinstance(cf, ValueFunctional):
+                    result += w * derivs[0]
+                elif isinstance(rf, LaplacianFunctional) and isinstance(cf, ValueFunctional):
+                    result += w * (r_sq * derivs[2] + d * derivs[1])
+                elif isinstance(rf, ValueFunctional) and isinstance(cf, LaplacianFunctional):
+                    result += w * (r_sq * derivs[2] + d * derivs[1])
+                elif isinstance(rf, LaplacianFunctional) and isinstance(cf, LaplacianFunctional):
+                    result += w * (
+                        d * (d + 2.0) * derivs[2]
+                        + 2.0 * (d + 2.0) * derivs[3]
+                        + derivs[4]
+                    )
+                elif isinstance(rf, DirectionalDerivativeFunctional) and isinstance(cf, ValueFunctional):
+                    result += w * (derivs[1] * get_a_dot_diff(rf))
+                elif isinstance(rf, ValueFunctional) and isinstance(cf, DirectionalDerivativeFunctional):
+                    result += (-w) * (derivs[1] * get_b_dot_diff(cf))
+                elif isinstance(rf, DirectionalDerivativeFunctional) and isinstance(cf, DirectionalDerivativeFunctional):
+                    a_dot_b = rf.directions @ cf.directions.T
+                    result += w * (
+                        -derivs[1] * a_dot_b
+                        - derivs[2] * (get_a_dot_diff(rf) * get_b_dot_diff(cf))
+                    )
+                elif isinstance(rf, LaplacianFunctional) and isinstance(cf, DirectionalDerivativeFunctional):
+                    result += (-w) * (
+                        ((d + 2.0) * derivs[2] + derivs[3]) * get_b_dot_diff(cf)
+                    )
+                elif isinstance(rf, DirectionalDerivativeFunctional) and isinstance(cf, LaplacianFunctional):
+                    result += w * (
+                        ((d + 2.0) * derivs[2] + derivs[3]) * get_a_dot_diff(rf)
+                    )
+        return self._validated_matrix(result, expected_shape=result.shape)
+
     def _evaluate_validated(
         self,
         row_functional: LinearFunctional,
@@ -72,28 +220,57 @@ class GeneralizedKernelEvaluator:
     ) -> np.ndarray:
         expected_shape = (len(row_points), len(column_points))
 
+        if isinstance(row_functional, LinearCombinationFunctional) or isinstance(
+            column_functional,
+            LinearCombinationFunctional,
+        ):
+            combined = self._try_evaluate_rbf_combination(
+                row_functional,
+                row_points,
+                column_functional,
+                column_points,
+            )
+            if combined is not None:
+                return combined
+
         if isinstance(row_functional, LinearCombinationFunctional):
+            nonzero = [t for t in row_functional.terms if t.coefficient != 0.0]
+            if len(nonzero) == 1:
+                sub = self._evaluate_validated(
+                    nonzero[0].functional,
+                    row_points,
+                    column_functional,
+                    column_points,
+                )
+                return sub if nonzero[0].coefficient == 1.0 else nonzero[0].coefficient * sub
             result = np.zeros(expected_shape, dtype=float)
-            for term in row_functional.terms:
-                if term.coefficient != 0.0:
-                    result += term.coefficient * self._evaluate_validated(
-                        term.functional,
-                        row_points,
-                        column_functional,
-                        column_points,
-                    )
+            for term in nonzero:
+                result += term.coefficient * self._evaluate_validated(
+                    term.functional,
+                    row_points,
+                    column_functional,
+                    column_points,
+                )
             return result
 
         if isinstance(column_functional, LinearCombinationFunctional):
+            nonzero = [t for t in column_functional.terms if t.coefficient != 0.0]
+            if len(nonzero) == 1:
+                sub = self._evaluate_validated(
+                    row_functional,
+                    row_points,
+                    nonzero[0].functional,
+                    column_points,
+                )
+                return sub if nonzero[0].coefficient == 1.0 else nonzero[0].coefficient * sub
             result = np.zeros(expected_shape, dtype=float)
-            for term in column_functional.terms:
-                if term.coefficient != 0.0:
-                    result += term.coefficient * self._evaluate_validated(
-                        row_functional,
-                        row_points,
-                        term.functional,
-                        column_points,
-                    )
+            for term in nonzero:
+                result += term.coefficient * self._evaluate_validated(
+                    row_functional,
+                    row_points,
+                    term.functional,
+                    column_points,
+                )
             return result
 
         pair_evaluator = self.pair_registry.resolve(
@@ -147,25 +324,39 @@ class GeneralizedKernelEvaluator:
         points: np.ndarray,
     ) -> np.ndarray:
         if isinstance(row_functional, LinearCombinationFunctional):
+            nonzero = [t for t in row_functional.terms if t.coefficient != 0.0]
+            if len(nonzero) == 1:
+                sub = self._diagonal_validated(
+                    nonzero[0].functional,
+                    column_functional,
+                    points,
+                )
+                return sub if nonzero[0].coefficient == 1.0 else nonzero[0].coefficient * sub
             result = np.zeros(len(points), dtype=float)
-            for term in row_functional.terms:
-                if term.coefficient != 0.0:
-                    result += term.coefficient * self._diagonal_validated(
-                        term.functional,
-                        column_functional,
-                        points,
-                    )
+            for term in nonzero:
+                result += term.coefficient * self._diagonal_validated(
+                    term.functional,
+                    column_functional,
+                    points,
+                )
             return result
 
         if isinstance(column_functional, LinearCombinationFunctional):
+            nonzero = [t for t in column_functional.terms if t.coefficient != 0.0]
+            if len(nonzero) == 1:
+                sub = self._diagonal_validated(
+                    row_functional,
+                    nonzero[0].functional,
+                    points,
+                )
+                return sub if nonzero[0].coefficient == 1.0 else nonzero[0].coefficient * sub
             result = np.zeros(len(points), dtype=float)
-            for term in column_functional.terms:
-                if term.coefficient != 0.0:
-                    result += term.coefficient * self._diagonal_validated(
-                        row_functional,
-                        term.functional,
-                        points,
-                    )
+            for term in nonzero:
+                result += term.coefficient * self._diagonal_validated(
+                    row_functional,
+                    term.functional,
+                    points,
+                )
             return result
 
         diagonal_evaluator = self.pair_registry.resolve_diagonal(
@@ -173,13 +364,16 @@ class GeneralizedKernelEvaluator:
             column_functional,
         )
         if diagonal_evaluator is not None:
-            result = diagonal_evaluator(
-                self.kernel,
-                row_functional,
-                column_functional,
-                points,
-            )
-            return self._validated_vector(result, expected_length=len(points))
+            try:
+                result = diagonal_evaluator(
+                    self.kernel,
+                    row_functional,
+                    column_functional,
+                    points,
+                )
+                return self._validated_vector(result, expected_length=len(points))
+            except NotImplementedError:
+                pass
 
         pair_evaluator = self.pair_registry.resolve(
             row_functional,
@@ -188,11 +382,12 @@ class GeneralizedKernelEvaluator:
         result = np.empty(len(points), dtype=float)
         for index in range(len(points)):
             point = points[index:index + 1]
+            idx_arr = np.array([index], dtype=int)
             value = pair_evaluator(
                 self.kernel,
-                row_functional,
+                row_functional.restrict(idx_arr),
                 point,
-                column_functional,
+                column_functional.restrict(idx_arr),
                 point,
             )
             result[index] = self._validated_matrix(
@@ -243,13 +438,26 @@ class GeneralizedKernelEvaluator:
             hi=data.n_conditions,
             name="global_condition_index",
         )
-        selected_condition = data.condition(index)
+        offset = 0
+        col_point = None
+        col_functional = None
+        for item in data.conditions:
+            next_offset = offset + item.n_conditions
+            if index < next_offset:
+                local_index = index - offset
+                col_point = item.collocation_points[local_index:local_index + 1]
+                col_functional = item.functional.restrict(
+                    np.array([local_index], dtype=int)
+                )
+                break
+            offset = next_offset
+        assert col_point is not None and col_functional is not None
         return np.concatenate([
-            self.evaluate(
+            self._evaluate_validated(
                 row_conditions.functional,
                 row_conditions.collocation_points,
-                selected_condition.functional,
-                selected_condition.point[None, :],
+                col_functional,
+                col_point,
             )[:, 0]
             for row_conditions in data.conditions
         ])

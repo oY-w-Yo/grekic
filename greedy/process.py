@@ -104,7 +104,12 @@ class GreedyState:
         self.n_selected = k + 1
         return coeff_new
 
-    def slice_prefix(self, n_selected: int) -> "GreedyState":
+    def slice_prefix(
+        self,
+        n_selected: int,
+        *,
+        copy_basis: bool = True,
+    ) -> "GreedyState":
         """Construct a retained prefix state from a completed path."""
         n_selected = int(n_selected)
         k_full = int(self.n_selected)
@@ -114,16 +119,30 @@ class GreedyState:
                 f"got {n_selected}."
             )
 
-        basis_values = self.basis_values[:, :n_selected].copy()
+        if not copy_basis and n_selected == self.basis_values.shape[1]:
+            basis_values = self.basis_values
+        else:
+            basis_values = self.basis_values[:, :n_selected].copy()
+
         newton_coefficients = self.newton_coefficients[:n_selected].copy()
-        residual = self.initial_residual - basis_values @ newton_coefficients
-        power_candidates_sq = (
-            self.initial_power_candidates_sq - np.sum(basis_values**2, axis=1)
-        )
+        if n_selected == k_full:
+            residual = self.residual if not copy_basis else self.residual.copy()
+            power_candidates_sq = (
+                self.power_candidates_sq
+                if not copy_basis
+                else self.power_candidates_sq.copy()
+            )
+        else:
+            residual = self.initial_residual - basis_values @ newton_coefficients
+            power_candidates_sq = np.maximum(
+                self.initial_power_candidates_sq
+                - np.einsum("ij,ij->i", basis_values, basis_values),
+                0.0,
+            )
 
         return type(self)(
             initial_power_candidates_sq=self.initial_power_candidates_sq,
-            power_candidates_sq=np.maximum(power_candidates_sq, 0.0),
+            power_candidates_sq=power_candidates_sq,
             initial_residual=self.initial_residual,
             residual=residual,
             basis_values=basis_values,
@@ -135,25 +154,29 @@ class GreedyState:
             n_selected=n_selected,
         )
 
-    def representer_coefficients(self) -> np.ndarray:
+    def representer_coefficients(self, n_selected: int | None = None) -> np.ndarray:
         """Convert Newton coefficients to selected-representer coefficients."""
-        n_selected = int(self.n_selected)
-        if n_selected == 0:
+        k = int(self.n_selected) if n_selected is None else int(n_selected)
+        if k < 0 or k > int(self.n_selected):
+            raise ValueError(
+                f"n_selected must be in [0, {int(self.n_selected)}]; got {k}."
+            )
+        if k == 0:
             return np.empty(0, dtype=float)
 
-        selected_indices = self.selected_candidate_indices[:n_selected]
+        selected_indices = self.selected_candidate_indices[:k]
         selected_basis = np.asarray(
-            self.basis_values[selected_indices, :n_selected],
+            self.basis_values[selected_indices, :k],
             dtype=float,
         )
         coefficients = np.asarray(
-            self.newton_coefficients[:n_selected],
+            self.newton_coefficients[:k],
             dtype=float,
         )
         upper = selected_basis.T
-        alpha = np.empty(n_selected, dtype=float)
+        alpha = np.empty(k, dtype=float)
         diag_tol = np.finfo(float).tiny
-        for i in range(n_selected - 1, -1, -1):
+        for i in range(k - 1, -1, -1):
             diag = float(upper[i, i])
             if not np.isfinite(diag) or abs(diag) <= diag_tol:
                 raise ValueError(
@@ -161,7 +184,7 @@ class GreedyState:
                     f"near-zero triangular diagonal at index {i}: {diag!r}."
                 )
             rhs = float(coefficients[i])
-            if i + 1 < n_selected:
+            if i + 1 < k:
                 rhs -= float(upper[i, i + 1:] @ alpha[i + 1:])
             alpha[i] = rhs / diag
         return alpha
@@ -255,6 +278,11 @@ def run_greedy_process(
     """
     history = GreedyHistory(records=[])
     stop_reason = STOP_MAX_CENTERS
+    selected_mask = np.zeros(n_candidates, dtype=bool)
+    if state.n_selected > 0:
+        selected_mask[
+            state.selected_candidate_indices[: state.n_selected]
+        ] = True
 
     for _iteration in range(max_steps):
         if state.n_selected == n_candidates:
@@ -263,10 +291,6 @@ def run_greedy_process(
 
         abs_residual = np.abs(state.residual)
         power_candidates = np.sqrt(np.maximum(state.power_candidates_sq, 0.0))
-        selected_mask = np.zeros(n_candidates, dtype=bool)
-        selected_mask[
-            state.selected_candidate_indices[: state.n_selected]
-        ] = True
 
         selection = point_selection_rule.select(
             abs_residual,
@@ -280,6 +304,7 @@ def run_greedy_process(
             break
 
         coeff_new = state.update(idx, normalizer, basis_values)
+        selected_mask[idx] = True
         n_selected = int(state.n_selected)
         residual_rmse = float(np.sqrt(np.mean(state.residual**2)))
         residual_max = float(np.max(np.abs(state.residual)))

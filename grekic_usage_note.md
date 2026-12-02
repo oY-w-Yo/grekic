@@ -205,15 +205,19 @@ evaluates the retained approximation under any functional pair supported by
 The current functional building blocks are:
 
 - `ValueFunctional`;
+- `DirectionalDerivativeFunctional`;
 - `LaplacianFunctional`;
 - `FunctionalTerm`;
 - `LinearCombinationFunctional`;
-- `second_order_elliptic_functional(diffusion, reaction)`.
+- `second_order_elliptic_functional(diffusion, reaction)`;
+- `neumann_functional(normals)`;
+- `robin_functional(normals, alpha=..., beta=...)`.
 
-`GeneralizedKernelEvaluator` evaluates value-value, value-Laplacian,
-Laplacian-value, and Laplacian-Laplacian kernel pairs. Primitive pair
-evaluation is supplied by `FunctionalPairRegistry`; constant-coefficient
-linear combinations are expanded recursively by the evaluator.
+`GeneralizedKernelEvaluator` evaluates all primitive pairs among
+`ValueFunctional`, `DirectionalDerivativeFunctional`, and `LaplacianFunctional`
+(for `GaussianKernel` and `Matern52Kernel`). Primitive pair evaluation is
+supplied by `FunctionalPairRegistry`; constant-coefficient linear combinations
+are expanded recursively by the evaluator.
 
 ### 4.3 Selected conditions and diagnostics
 

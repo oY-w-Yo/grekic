@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 from grekic import (
+    DirectionalDerivativeFunctional,
     FunctionalPairRegistry,
     GaussianKernel,
     LaplacianFunctional,
@@ -65,6 +66,40 @@ def test_default_registry_evaluators_match_kernel_operations(
     expected = getattr(kernel, expected_method)(X, Y)
 
     np.testing.assert_array_equal(actual, expected)
+
+
+def test_default_registry_supports_all_directional_pairs():
+    registry = create_default_functional_pair_registry()
+    kernel = GaussianKernel(gamma=0.7)
+    X = np.array([[-0.8, 0.2], [0.1, -0.3], [0.9, 0.4]])
+    Y = np.array([[-0.4, -0.1], [0.6, 0.7]])
+    A = np.array([[1.0, 0.0], [0.0, 1.0], [-0.5, 0.5]])
+    B = np.array([[0.0, -1.0], [1.0, 1.0]])
+    d_row = DirectionalDerivativeFunctional(A)
+    d_col = DirectionalDerivativeFunctional(B)
+    val = ValueFunctional()
+    lap = LaplacianFunctional()
+
+    np.testing.assert_array_equal(
+        _evaluate(registry, kernel, d_row, X, val, Y),
+        kernel.directional_derivative_wrt_first(X, Y, A),
+    )
+    np.testing.assert_array_equal(
+        _evaluate(registry, kernel, val, X, d_col, Y),
+        kernel.directional_derivative_wrt_second(X, Y, B),
+    )
+    np.testing.assert_array_equal(
+        _evaluate(registry, kernel, d_row, X, d_col, Y),
+        kernel.directional_second_derivative(X, Y, A, B),
+    )
+    np.testing.assert_array_equal(
+        _evaluate(registry, kernel, lap, X, d_col, Y),
+        kernel.laplacian_directional_derivative(X, Y, B),
+    )
+    np.testing.assert_array_equal(
+        _evaluate(registry, kernel, d_row, X, lap, Y),
+        kernel.directional_derivative_laplacian(X, Y, A),
+    )
 
 
 def test_empty_registry_can_register_and_resolve_custom_pair():
@@ -141,10 +176,15 @@ def test_default_value_diagonal_uses_kernel_diagonal():
 
 
 def test_missing_optional_diagonal_evaluator_returns_none():
-    registry = create_default_functional_pair_registry()
+    registry = FunctionalPairRegistry()
+    registry.register(
+        CustomFunctional,
+        ValueFunctional,
+        lambda kernel, row_functional, X, column_functional, Y: kernel.eval(X, Y),
+    )
 
     assert registry.resolve_diagonal(
-        LaplacianFunctional(),
+        CustomFunctional(),
         ValueFunctional(),
     ) is None
 

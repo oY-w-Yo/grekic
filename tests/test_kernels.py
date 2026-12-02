@@ -12,6 +12,7 @@ from grekic.utils import (
 from grekic.kernel import (
     GaussianKernel,
     Matern32Kernel,
+    Matern52Kernel,
     PolynomialKernel,
     kernel_from_config,
 )
@@ -452,6 +453,12 @@ def test_non_gaussian_bilaplacian_not_implemented_for_now():
 
     with pytest.raises(NotImplementedError, match="bilaplacian"):
         kernel.bilaplacian(np.array([[0.0]]), np.array([[1.0]]))
+    with pytest.raises(NotImplementedError, match="directional_derivative_wrt_first"):
+        kernel.directional_derivative_wrt_first(
+            np.array([[0.0]]),
+            np.array([[1.0]]),
+            np.array([[1.0]]),
+        )
     with pytest.raises(NotImplementedError, match="partial_derivative"):
         kernel.partial_derivative(
             np.array([[0.0]]),
@@ -459,3 +466,137 @@ def test_non_gaussian_bilaplacian_not_implemented_for_now():
             alpha=(1,),
             beta=(0,),
         )
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        GaussianKernel(gamma=1.3),
+        Matern52Kernel(gamma=1.7),
+    ],
+)
+def test_smooth_rbf_directional_and_bilaplacian_derivatives_match_finite_differences(kernel):
+    rng = np.random.default_rng(7)
+    X = rng.uniform(-0.8, 0.8, size=(4, 3))
+    Y = rng.uniform(-0.8, 0.8, size=(3, 3))
+    A = rng.normal(size=X.shape)
+    B = rng.normal(size=Y.shape)
+    h = 1e-5
+
+    # 1. directional_derivative_wrt_first & second
+    dfirst_fd = np.empty((len(X), len(Y)))
+    for i in range(len(X)):
+        xp = X[i:i + 1] + h * A[i:i + 1]
+        xm = X[i:i + 1] - h * A[i:i + 1]
+        dfirst_fd[i] = (kernel.eval(xp, Y)[0] - kernel.eval(xm, Y)[0]) / (2.0 * h)
+    np.testing.assert_allclose(
+        kernel.directional_derivative_wrt_first(X, Y, A),
+        dfirst_fd,
+        rtol=1e-7,
+        atol=1e-8,
+    )
+
+    dsecond_fd = np.empty((len(X), len(Y)))
+    for j in range(len(Y)):
+        yp = Y[j:j + 1] + h * B[j:j + 1]
+        ym = Y[j:j + 1] - h * B[j:j + 1]
+        dsecond_fd[:, j] = (kernel.eval(X, yp)[:, 0] - kernel.eval(X, ym)[:, 0]) / (2.0 * h)
+    np.testing.assert_allclose(
+        kernel.directional_derivative_wrt_second(X, Y, B),
+        dsecond_fd,
+        rtol=1e-7,
+        atol=1e-8,
+    )
+
+    # 2. directional_second_derivative
+    d2_fd = np.empty((len(X), len(Y)))
+    for i in range(len(X)):
+        xp = X[i:i + 1] + h * A[i:i + 1]
+        xm = X[i:i + 1] - h * A[i:i + 1]
+        d2_fd[i] = (
+            kernel.directional_derivative_wrt_second(xp, Y, B)[0]
+            - kernel.directional_derivative_wrt_second(xm, Y, B)[0]
+        ) / (2.0 * h)
+    np.testing.assert_allclose(
+        kernel.directional_second_derivative(X, Y, A, B),
+        d2_fd,
+        rtol=1e-6,
+        atol=1e-7,
+    )
+
+    # 3. laplacian_directional_derivative & directional_derivative_laplacian
+    lap_d_fd = np.empty((len(X), len(Y)))
+    for j in range(len(Y)):
+        yp = Y[j:j + 1] + h * B[j:j + 1]
+        ym = Y[j:j + 1] - h * B[j:j + 1]
+        lap_d_fd[:, j] = (
+            kernel.laplacian_wrt_first(X, yp)[:, 0]
+            - kernel.laplacian_wrt_first(X, ym)[:, 0]
+        ) / (2.0 * h)
+    np.testing.assert_allclose(
+        kernel.laplacian_directional_derivative(X, Y, B),
+        lap_d_fd,
+        rtol=1e-6,
+        atol=1e-7,
+    )
+
+    d_lap_fd = np.empty((len(X), len(Y)))
+    for i in range(len(X)):
+        xp = X[i:i + 1] + h * A[i:i + 1]
+        xm = X[i:i + 1] - h * A[i:i + 1]
+        d_lap_fd[i] = (
+            kernel.laplacian_wrt_second(xp, Y)[0]
+            - kernel.laplacian_wrt_second(xm, Y)[0]
+        ) / (2.0 * h)
+    np.testing.assert_allclose(
+        kernel.directional_derivative_laplacian(X, Y, A),
+        d_lap_fd,
+        rtol=1e-6,
+        atol=1e-7,
+    )
+
+    # 4. bilaplacian (via 2nd-order central FD of laplacian_wrt_second)
+    bilap_fd = np.zeros((len(X), len(Y)))
+    h_lap = 1e-4
+    for coord in range(X.shape[1]):
+        step = np.zeros_like(X)
+        step[:, coord] = h_lap
+        bilap_fd += (
+            kernel.laplacian_wrt_second(X + step, Y)
+            - 2.0 * kernel.laplacian_wrt_second(X, Y)
+            + kernel.laplacian_wrt_second(X - step, Y)
+        ) / (h_lap * h_lap)
+    np.testing.assert_allclose(
+        kernel.bilaplacian(X, Y),
+        bilap_fd,
+        rtol=2e-4,
+        atol=1e-4,
+    )
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        GaussianKernel(gamma=1.3),
+        Matern52Kernel(gamma=1.7),
+    ],
+)
+def test_smooth_rbf_coincident_points_and_symmetry(kernel):
+    X = np.array([[0.0, 0.0], [0.4, -0.3], [-0.2, 0.5]])
+    A = np.array([[1.0, 0.0], [0.6, -0.8], [0.0, 2.0]])
+
+    d1_first = kernel.directional_derivative_wrt_first(X, X, A)
+    d1_second = kernel.directional_derivative_wrt_second(X, X, A)
+    d2 = kernel.directional_second_derivative(X, X, A, A)
+    lap_d = kernel.laplacian_directional_derivative(X, X, A)
+    d_lap = kernel.directional_derivative_laplacian(X, X, A)
+    bilap = kernel.bilaplacian(X, X)
+
+    for mat in (d1_first, d1_second, d2, lap_d, d_lap, bilap):
+        assert np.all(np.isfinite(mat))
+    np.testing.assert_allclose(d1_first, d1_second.T, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(d2, d2.T, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(lap_d, d_lap.T, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(bilap, bilap.T, rtol=1e-14, atol=1e-14)
+    assert np.all(np.diag(d2) > 0.0)
+    assert np.all(np.diag(bilap) > 0.0)

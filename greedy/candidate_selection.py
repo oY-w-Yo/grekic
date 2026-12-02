@@ -154,36 +154,54 @@ class BetaGreedyPointSelectionRule:
                 "all candidates are already selected."
             )
 
-        # Log-scores: cheaper and more stable than raw scores, identical argmax.
-        log_scores = self._compute_log_scores(abs_residual_arr, power_arr)
-        if np.any(np.isnan(log_scores)) or np.any(np.isposinf(log_scores)):
-            raise ValueError("Selection log-scores must not be NaN or positive infinity.")
-
-        masked_log_scores = np.where(available, log_scores, -np.inf)
-        if np.all(np.isneginf(masked_log_scores)):
-            candidate_index = int(np.nonzero(available)[0][0])
+        # Fast path for pure f-greedy (beta=1) and p-greedy (beta=0):
+        # argmax of |r| or P matches log-score argmax without array-wide log().
+        if self.beta == 1.0:
+            candidate_index = int(
+                np.argmax(np.where(available, abs_residual_arr, -np.inf))
+            )
+            score = float(max(abs_residual_arr[candidate_index], self.residual_floor))
+            log_score = float(np.log(score)) if score > 0.0 else -np.inf
+        elif self.beta == 0.0:
+            candidate_index = int(
+                np.argmax(np.where(available, power_arr, -np.inf))
+            )
+            score = float(max(power_arr[candidate_index], self.power_floor))
+            log_score = float(np.log(score))
         else:
-            # Float log-scores can collapse a near-tie; the raw score preserves
-            # the ordering there. Raw is evaluated only inside the tied set.
-            best_log = float(np.max(masked_log_scores))
-            tied = available & (log_scores == best_log)
-            if np.count_nonzero(tied) > 1:
-                raw_scores = self._compute_scores(
-                    abs_residual_arr, power_arr
-                )
-                candidate_index = int(
-                    np.argmax(np.where(tied, raw_scores, -np.inf))
-                )
+            # Log-scores: cheaper and more stable than raw scores, identical argmax.
+            log_scores = self._compute_log_scores(abs_residual_arr, power_arr)
+            if np.any(np.isnan(log_scores)) or np.any(np.isposinf(log_scores)):
+                raise ValueError("Selection log-scores must not be NaN or positive infinity.")
+
+            masked_log_scores = np.where(available, log_scores, -np.inf)
+            if np.all(np.isneginf(masked_log_scores)):
+                candidate_index = int(np.nonzero(available)[0][0])
             else:
-                candidate_index = int(np.argmax(masked_log_scores))
-        score = self._compute_scores(
-            abs_residual_arr[[candidate_index]],
-            power_arr[[candidate_index]],
-        )[0]
+                # Float log-scores can collapse a near-tie; the raw score preserves
+                # the ordering there. Raw is evaluated only inside the tied set.
+                best_log = float(np.max(masked_log_scores))
+                tied = available & (log_scores == best_log)
+                if np.count_nonzero(tied) > 1:
+                    raw_scores = self._compute_scores(
+                        abs_residual_arr, power_arr
+                    )
+                    candidate_index = int(
+                        np.argmax(np.where(tied, raw_scores, -np.inf))
+                    )
+                else:
+                    candidate_index = int(np.argmax(masked_log_scores))
+            score = float(
+                self._compute_scores(
+                    abs_residual_arr[[candidate_index]],
+                    power_arr[[candidate_index]],
+                )[0]
+            )
+            log_score = float(log_scores[candidate_index])
         return PointSelectionResult(
             candidate_index=candidate_index,
-            score=float(score),
-            log_score=float(log_scores[candidate_index]),
+            score=score,
+            log_score=log_score,
             abs_residual=float(abs_residual_arr[candidate_index]),
             power=float(power_arr[candidate_index]),
             rule_name=self.rule_name,

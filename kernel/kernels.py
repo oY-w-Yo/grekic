@@ -14,7 +14,11 @@ from typing import Any, Dict
 
 import numpy as np
 
-from ..utils.distances import pairwise_distance, pairwise_euclidean_distance
+from ..utils.distances import (
+    pairwise_distance,
+    pairwise_euclidean_distance,
+    pairwise_squared_euclidean_distance,
+)
 from .differentiation import (
     DerivativeCache,
     DifferentiableFunction,
@@ -123,6 +127,95 @@ class Kernel(ABC):
         """Return Δ_x Δ_y K(X, Y)."""
         raise NotImplementedError(
             f"{type(self).__name__} does not implement bilaplacian()."
+        )
+
+    def directional_derivative_wrt_first(self, X, Y, directions_first) -> np.ndarray:
+        """Return ``(d_i . grad_x) K(X_i, Y_j)``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement directional_derivative_wrt_first()."
+        )
+
+    def directional_derivative_wrt_second(self, X, Y, directions_second) -> np.ndarray:
+        """Return ``(d_j . grad_y) K(X_i, Y_j)``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement directional_derivative_wrt_second()."
+        )
+
+    def directional_second_derivative(
+        self,
+        X,
+        Y,
+        directions_first,
+        directions_second,
+    ) -> np.ndarray:
+        """Return ``(a_i . grad_x)(b_j . grad_y) K(X_i, Y_j)``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement directional_second_derivative()."
+        )
+
+    def laplacian_directional_derivative(self, X, Y, directions_second) -> np.ndarray:
+        """Return ``Delta_x (b_j . grad_y) K(X_i, Y_j)``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement laplacian_directional_derivative()."
+        )
+
+    def directional_derivative_laplacian(self, X, Y, directions_first) -> np.ndarray:
+        """Return ``(a_i . grad_x) Delta_y K(X_i, Y_j)``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement directional_derivative_laplacian()."
+        )
+
+    def diagonal_laplacian_wrt_first(self, X) -> np.ndarray:
+        """Return ``diag(Delta_x K(X, X))``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement diagonal_laplacian_wrt_first()."
+        )
+
+    def diagonal_laplacian_wrt_second(self, X) -> np.ndarray:
+        """Return ``diag(Delta_y K(X, X))``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement diagonal_laplacian_wrt_second()."
+        )
+
+    def diagonal_bilaplacian(self, X) -> np.ndarray:
+        """Return ``diag(Delta_x Delta_y K(X, X))``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement diagonal_bilaplacian()."
+        )
+
+    def diagonal_directional_wrt_first(self, X, directions_first) -> np.ndarray:
+        """Return ``diag((a_i . grad_x) K(X, X))``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement diagonal_directional_wrt_first()."
+        )
+
+    def diagonal_directional_wrt_second(self, X, directions_second) -> np.ndarray:
+        """Return ``diag((b_i . grad_y) K(X, X))``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement diagonal_directional_wrt_second()."
+        )
+
+    def diagonal_directional_second(
+        self,
+        X,
+        directions_first,
+        directions_second,
+    ) -> np.ndarray:
+        """Return ``diag((a_i . grad_x)(b_j . grad_y) K(X, X))``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement diagonal_directional_second()."
+        )
+
+    def diagonal_laplacian_directional(self, X, directions_second) -> np.ndarray:
+        """Return ``diag(Delta_x (b_j . grad_y) K(X, X))``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement diagonal_laplacian_directional()."
+        )
+
+    def diagonal_directional_laplacian(self, X, directions_first) -> np.ndarray:
+        """Return ``diag((a_i . grad_x) Delta_y K(X, X))``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement diagonal_directional_laplacian()."
         )
 
     @abstractmethod
@@ -264,16 +357,275 @@ class RBFKernel(Kernel):
         """
         return self.laplacian_wrt_first(X, Y)
 
+    def _radial_derivatives(self, r_sq: np.ndarray, *, max_order: int) -> tuple[np.ndarray, ...]:
+        """Return radial derivatives w.r.t. ``s = r^2 / 2`` up to ``max_order``.
+
+        Subclasses implementing smooth radial profiles override this to return
+        ``(phi_0, phi_1, ...,)`` where ``phi_k = d^k phi / ds^k`` for ``k <= 2``,
+        ``2 * s * phi_3`` for ``k == 3``, and ``4 * s^2 * phi_4`` for ``k == 4``.
+        """
+        del r_sq, max_order
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement _radial_derivatives()."
+        )
+
+    @staticmethod
+    def _validate_point_pair_and_directions(
+        X,
+        Y,
+        *,
+        directions_first=None,
+        directions_second=None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+        X_arr = as_valid_point_matrix(X, name="X")
+        Y_arr = as_valid_point_matrix(Y, name="Y")
+        if X_arr.shape[1] != Y_arr.shape[1]:
+            raise ValueError(
+                "X and Y must have the same feature dimension; "
+                f"got X.shape={X_arr.shape} and Y.shape={Y_arr.shape}."
+            )
+        A_arr = None
+        if directions_first is not None:
+            A_arr = as_valid_point_matrix(directions_first, name="directions_first")
+            if A_arr.shape != X_arr.shape:
+                raise ValueError(
+                    "directions_first shape must match X; "
+                    f"got {A_arr.shape} and {X_arr.shape}."
+                )
+        B_arr = None
+        if directions_second is not None:
+            B_arr = as_valid_point_matrix(directions_second, name="directions_second")
+            if B_arr.shape != Y_arr.shape:
+                raise ValueError(
+                    "directions_second shape must match Y; "
+                    f"got {B_arr.shape} and {Y_arr.shape}."
+                )
+        return X_arr, Y_arr, A_arr, B_arr
+
+    def _require_radial_derivatives(
+        self,
+        r_sq: np.ndarray,
+        *,
+        max_order: int,
+        method_name: str,
+    ) -> tuple[np.ndarray, ...]:
+        try:
+            return self._radial_derivatives(r_sq, max_order=max_order)
+        except NotImplementedError as exc:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not implement {method_name}()."
+            ) from exc
+
+    def directional_derivative_wrt_first(self, X, Y, directions_first) -> np.ndarray:
+        """Return ``(a_i . grad_x) K(X_i, Y_j) = phi_1 * (a_i . (x_i - y_j))``."""
+        X_arr, Y_arr, A_arr, _ = self._validate_point_pair_and_directions(
+            X, Y, directions_first=directions_first,
+        )
+        assert A_arr is not None
+        r_sq = pairwise_squared_euclidean_distance(X_arr, Y_arr)
+        _, phi_1 = self._require_radial_derivatives(
+            r_sq, max_order=1, method_name="directional_derivative_wrt_first",
+        )
+        a_dot_x = np.sum(A_arr * X_arr, axis=1, keepdims=True)
+        a_dot_diff = a_dot_x - A_arr @ Y_arr.T
+        return phi_1 * a_dot_diff
+
+    def directional_derivative_wrt_second(self, X, Y, directions_second) -> np.ndarray:
+        """Return ``(b_j . grad_y) K(X_i, Y_j) = -phi_1 * (b_j . (x_i - y_j))``."""
+        X_arr, Y_arr, _, B_arr = self._validate_point_pair_and_directions(
+            X, Y, directions_second=directions_second,
+        )
+        assert B_arr is not None
+        r_sq = pairwise_squared_euclidean_distance(X_arr, Y_arr)
+        _, phi_1 = self._require_radial_derivatives(
+            r_sq, max_order=1, method_name="directional_derivative_wrt_second",
+        )
+        b_dot_y = np.sum(B_arr * Y_arr, axis=1)
+        b_dot_diff = X_arr @ B_arr.T - b_dot_y
+        return -phi_1 * b_dot_diff
+
+    def directional_second_derivative(
+        self,
+        X,
+        Y,
+        directions_first,
+        directions_second,
+    ) -> np.ndarray:
+        """Return ``(a_i . grad_x)(b_j . grad_y) K(X_i, Y_j)``."""
+        X_arr, Y_arr, A_arr, B_arr = self._validate_point_pair_and_directions(
+            X, Y, directions_first=directions_first, directions_second=directions_second,
+        )
+        assert A_arr is not None and B_arr is not None
+        r_sq = pairwise_squared_euclidean_distance(X_arr, Y_arr)
+        _, phi_1, phi_2 = self._require_radial_derivatives(
+            r_sq, max_order=2, method_name="directional_second_derivative",
+        )
+        a_dot_x = np.sum(A_arr * X_arr, axis=1, keepdims=True)
+        b_dot_y = np.sum(B_arr * Y_arr, axis=1)
+        a_dot_diff = a_dot_x - A_arr @ Y_arr.T
+        b_dot_diff = X_arr @ B_arr.T - b_dot_y
+        a_dot_b = A_arr @ B_arr.T
+        return -phi_1 * a_dot_b - phi_2 * (a_dot_diff * b_dot_diff)
+
+    def laplacian_directional_derivative(self, X, Y, directions_second) -> np.ndarray:
+        """Return ``Delta_x (b_j . grad_y) K(X_i, Y_j)``."""
+        X_arr, Y_arr, _, B_arr = self._validate_point_pair_and_directions(
+            X, Y, directions_second=directions_second,
+        )
+        assert B_arr is not None
+        d = X_arr.shape[1]
+        r_sq = pairwise_squared_euclidean_distance(X_arr, Y_arr)
+        _, _, phi_2, two_s_phi_3 = self._require_radial_derivatives(
+            r_sq, max_order=3, method_name="laplacian_directional_derivative",
+        )
+        b_dot_y = np.sum(B_arr * Y_arr, axis=1)
+        b_dot_diff = X_arr @ B_arr.T - b_dot_y
+        return -((d + 2.0) * phi_2 + two_s_phi_3) * b_dot_diff
+
+    def directional_derivative_laplacian(self, X, Y, directions_first) -> np.ndarray:
+        """Return ``(a_i . grad_x) Delta_y K(X_i, Y_j)``."""
+        X_arr, Y_arr, A_arr, _ = self._validate_point_pair_and_directions(
+            X, Y, directions_first=directions_first,
+        )
+        assert A_arr is not None
+        d = X_arr.shape[1]
+        r_sq = pairwise_squared_euclidean_distance(X_arr, Y_arr)
+        _, _, phi_2, two_s_phi_3 = self._require_radial_derivatives(
+            r_sq, max_order=3, method_name="directional_derivative_laplacian",
+        )
+        a_dot_x = np.sum(A_arr * X_arr, axis=1, keepdims=True)
+        a_dot_diff = a_dot_x - A_arr @ Y_arr.T
+        return ((d + 2.0) * phi_2 + two_s_phi_3) * a_dot_diff
+
     def bilaplacian(self, X, Y) -> np.ndarray:
         """Return Δ_x Δ_y K(X, Y).
 
-        Subclasses should override with stable analytic formulas when the
-        derivative exists.  The base radial class does not provide a generic
-        fourth-order finite-difference fallback.
+        Subclasses should override ``_radial_derivatives`` (or this method) with
+        stable analytic formulas when the derivative exists.
         """
-        raise NotImplementedError(
-            f"{type(self).__name__} does not implement bilaplacian()."
+        X_arr, Y_arr, _, _ = self._validate_point_pair_and_directions(X, Y)
+        d = X_arr.shape[1]
+        r_sq = pairwise_squared_euclidean_distance(X_arr, Y_arr)
+        _, _, phi_2, two_s_phi_3, four_s2_phi_4 = self._require_radial_derivatives(
+            r_sq, max_order=4, method_name="bilaplacian",
         )
+        return (
+            d * (d + 2.0) * phi_2
+            + 2.0 * (d + 2.0) * two_s_phi_3
+            + four_s2_phi_4
+        )
+
+    def diagonal_laplacian_wrt_first(self, X) -> np.ndarray:
+        X_arr = as_valid_point_matrix(X, name="X")
+        d = X_arr.shape[1]
+        r_sq0 = np.zeros((1, 1), dtype=float)
+        try:
+            _, phi_1 = self._radial_derivatives(r_sq0, max_order=1)
+            val0 = float(phi_1[0, 0])
+        except NotImplementedError:
+            val0 = float(
+                self.evaluate_distances_laplacian(np.zeros(1, dtype=float))[0]
+            )
+            return np.full(X_arr.shape[0], d * val0, dtype=float)
+        return np.full(X_arr.shape[0], d * val0, dtype=float)
+
+    def diagonal_laplacian_wrt_second(self, X) -> np.ndarray:
+        return self.diagonal_laplacian_wrt_first(X)
+
+    def diagonal_bilaplacian(self, X) -> np.ndarray:
+        X_arr = as_valid_point_matrix(X, name="X")
+        d = X_arr.shape[1]
+        r_sq0 = np.zeros((1, 1), dtype=float)
+        _, _, phi_2, _, _ = self._require_radial_derivatives(
+            r_sq0, max_order=4, method_name="diagonal_bilaplacian",
+        )
+        return np.full(X_arr.shape[0], d * (d + 2.0) * float(phi_2[0, 0]), dtype=float)
+
+    def diagonal_directional_wrt_first(self, X, directions_first) -> np.ndarray:
+        X_arr = as_valid_point_matrix(X, name="X")
+        A_arr = as_valid_point_matrix(directions_first, name="directions_first")
+        if A_arr.shape != X_arr.shape:
+            raise ValueError(
+                "directions_first shape must match X; "
+                f"got {A_arr.shape} and {X_arr.shape}."
+            )
+        self._require_radial_derivatives(
+            np.zeros((1, 1), dtype=float),
+            max_order=1,
+            method_name="diagonal_directional_wrt_first",
+        )
+        return np.zeros(X_arr.shape[0], dtype=float)
+
+    def diagonal_directional_wrt_second(self, X, directions_second) -> np.ndarray:
+        X_arr = as_valid_point_matrix(X, name="X")
+        B_arr = as_valid_point_matrix(directions_second, name="directions_second")
+        if B_arr.shape != X_arr.shape:
+            raise ValueError(
+                "directions_second shape must match X; "
+                f"got {B_arr.shape} and {X_arr.shape}."
+            )
+        self._require_radial_derivatives(
+            np.zeros((1, 1), dtype=float),
+            max_order=1,
+            method_name="diagonal_directional_wrt_second",
+        )
+        return np.zeros(X_arr.shape[0], dtype=float)
+
+    def diagonal_directional_second(
+        self,
+        X,
+        directions_first,
+        directions_second,
+    ) -> np.ndarray:
+        X_arr = as_valid_point_matrix(X, name="X")
+        A_arr = as_valid_point_matrix(directions_first, name="directions_first")
+        B_arr = as_valid_point_matrix(directions_second, name="directions_second")
+        if A_arr.shape != X_arr.shape:
+            raise ValueError(
+                "directions_first shape must match X; "
+                f"got {A_arr.shape} and {X_arr.shape}."
+            )
+        if B_arr.shape != X_arr.shape:
+            raise ValueError(
+                "directions_second shape must match X; "
+                f"got {B_arr.shape} and {X_arr.shape}."
+            )
+        _, phi_1, _ = self._require_radial_derivatives(
+            np.zeros((1, 1), dtype=float),
+            max_order=2,
+            method_name="diagonal_directional_second",
+        )
+        return -float(phi_1[0, 0]) * np.sum(A_arr * B_arr, axis=1)
+
+    def diagonal_laplacian_directional(self, X, directions_second) -> np.ndarray:
+        X_arr = as_valid_point_matrix(X, name="X")
+        B_arr = as_valid_point_matrix(directions_second, name="directions_second")
+        if B_arr.shape != X_arr.shape:
+            raise ValueError(
+                "directions_second shape must match X; "
+                f"got {B_arr.shape} and {X_arr.shape}."
+            )
+        self._require_radial_derivatives(
+            np.zeros((1, 1), dtype=float),
+            max_order=3,
+            method_name="diagonal_laplacian_directional",
+        )
+        return np.zeros(X_arr.shape[0], dtype=float)
+
+    def diagonal_directional_laplacian(self, X, directions_first) -> np.ndarray:
+        X_arr = as_valid_point_matrix(X, name="X")
+        A_arr = as_valid_point_matrix(directions_first, name="directions_first")
+        if A_arr.shape != X_arr.shape:
+            raise ValueError(
+                "directions_first shape must match X; "
+                f"got {A_arr.shape} and {X_arr.shape}."
+            )
+        self._require_radial_derivatives(
+            np.zeros((1, 1), dtype=float),
+            max_order=3,
+            method_name="diagonal_directional_laplacian",
+        )
+        return np.zeros(X_arr.shape[0], dtype=float)
 
     def eval(self, X, Y) -> np.ndarray:
         """Evaluate ``K(X, Y)`` from pairwise distances.
@@ -398,6 +750,26 @@ class GaussianKernel(RBFKernel):
         r_arr = np.asarray(r, dtype=float)
         phi = np.exp(-self.gamma * r_arr * r_arr)
         return 2.0 * self.gamma * phi * (2.0 * self.gamma * r_arr * r_arr - 1.0)
+
+    def _radial_derivatives(self, r_sq: np.ndarray, *, max_order: int) -> tuple[np.ndarray, ...]:
+        g = self.gamma
+        phi_0 = np.exp(-g * r_sq)
+        if max_order == 0:
+            return (phi_0,)
+        c1 = -2.0 * g
+        phi_1 = c1 * phi_0
+        if max_order == 1:
+            return (phi_0, phi_1)
+        phi_2 = (c1 * c1) * phi_0
+        if max_order == 2:
+            return (phi_0, phi_1, phi_2)
+        c3 = -8.0 * g**3
+        two_s_phi_3 = (c3 * r_sq) * phi_0
+        if max_order == 3:
+            return (phi_0, phi_1, phi_2, two_s_phi_3)
+        c4 = 16.0 * g**4
+        four_s2_phi_4 = (c4 * r_sq * r_sq) * phi_0
+        return (phi_0, phi_1, phi_2, two_s_phi_3, four_s2_phi_4)
 
     def partial_derivative(self, X, Y, alpha, beta) -> np.ndarray:
         """Return ``D_x^alpha D_y^beta K(X, Y)`` for the Gaussian kernel."""
@@ -636,6 +1008,27 @@ class Matern52Kernel(MaternKernel):
         g = self.gamma
         a = g * r_arr
         return -g * g / 3.0 * (1.0 + a - a * a) * np.exp(-a)
+
+    def _radial_derivatives(self, r_sq: np.ndarray, *, max_order: int) -> tuple[np.ndarray, ...]:
+        g = self.gamma
+        a = g * np.sqrt(r_sq)
+        exp_neg_a = np.exp(-a)
+        phi_0 = (1.0 + a + (a * a) / 3.0) * exp_neg_a
+        if max_order == 0:
+            return (phi_0,)
+        g2 = g * g
+        phi_1 = -(g2 / 3.0) * (1.0 + a) * exp_neg_a
+        if max_order == 1:
+            return (phi_0, phi_1)
+        g4_third = (g2 * g2) / 3.0
+        phi_2 = g4_third * exp_neg_a
+        if max_order == 2:
+            return (phi_0, phi_1, phi_2)
+        two_s_phi_3 = -g4_third * a * exp_neg_a
+        if max_order == 3:
+            return (phi_0, phi_1, phi_2, two_s_phi_3)
+        four_s2_phi_4 = g4_third * a * (1.0 + a) * exp_neg_a
+        return (phi_0, phi_1, phi_2, two_s_phi_3, four_s2_phi_4)
 
     def get_params(self) -> Dict[str, Any]:
         return {

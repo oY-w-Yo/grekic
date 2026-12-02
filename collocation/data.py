@@ -10,6 +10,7 @@ import numpy as np
 
 from ..utils.validation import (
     _as_1d_finite_array,
+    _as_1d_integer_array,
     _as_valid_finite_point_matrix,
     validate_index_range,
 )
@@ -68,6 +69,73 @@ class ValueFunctional(LinearFunctional):
         return {"type": self.name}
 
 
+@dataclass(frozen=True, eq=False)
+class DirectionalDerivativeFunctional(LinearFunctional):
+    """Directional derivative functionals ``lambda_i(u) = d_i . grad u(x_i)``."""
+
+    directions: np.ndarray
+
+    def __post_init__(self) -> None:
+        directions = _as_valid_finite_point_matrix(
+            self.directions,
+            name="directions",
+        )
+        if len(directions) == 0:
+            raise ValueError(
+                "directions must contain at least one direction vector."
+            )
+        object.__setattr__(self, "directions", _immutable_copy(directions))
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, DirectionalDerivativeFunctional):
+            return NotImplemented
+        return (
+            self.directions.shape == other.directions.shape
+            and np.array_equal(self.directions, other.directions)
+        )
+
+    @property
+    def name(self) -> str:
+        return "directional_derivative"
+
+    @property
+    def n_directions(self) -> int:
+        return int(len(self.directions))
+
+    @property
+    def dim(self) -> int:
+        return int(self.directions.shape[1])
+
+    def validate_collocation_points(self, collocation_points: np.ndarray) -> None:
+        points = np.asarray(collocation_points, dtype=float)
+        if points.ndim != 2:
+            raise ValueError(
+                "DirectionalDerivativeFunctional collocation_points must have shape (n, d)."
+            )
+        if points.shape != self.directions.shape:
+            raise ValueError(
+                "DirectionalDerivativeFunctional collocation_points shape "
+                f"{points.shape} must match directions shape {self.directions.shape}."
+            )
+
+    def restrict(self, indices) -> DirectionalDerivativeFunctional:
+        idx = _as_1d_integer_array(np.asarray(indices), name="indices")
+        if idx.size == 0:
+            raise ValueError("indices must contain at least one index.")
+        if np.any(idx < 0) or np.any(idx >= len(self.directions)):
+            raise IndexError(
+                f"indices must be in [0, {len(self.directions)})."
+            )
+        return DirectionalDerivativeFunctional(self.directions[idx])
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.name,
+            "n_directions": self.n_directions,
+            "dim": self.dim,
+        }
+
+
 @dataclass(frozen=True)
 class LaplacianFunctional(LinearFunctional):
     """Laplacian evaluation functionals ``lambda_x(u) = Delta u(x)``."""
@@ -89,6 +157,73 @@ class LaplacianFunctional(LinearFunctional):
 
     def to_dict(self) -> dict[str, Any]:
         return {"type": self.name}
+
+
+@dataclass(frozen=True, eq=False)
+class DirectionalDerivativeFunctional(LinearFunctional):
+    """Directional derivative functionals ``lambda_i(u) = d_i . grad u(x_i)``."""
+
+    directions: np.ndarray
+
+    def __post_init__(self) -> None:
+        directions = _as_valid_finite_point_matrix(
+            self.directions,
+            name="directions",
+        )
+        if len(directions) == 0:
+            raise ValueError(
+                "directions must contain at least one direction vector."
+            )
+        object.__setattr__(self, "directions", _immutable_copy(directions))
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, DirectionalDerivativeFunctional):
+            return NotImplemented
+        return (
+            self.directions.shape == other.directions.shape
+            and np.array_equal(self.directions, other.directions)
+        )
+
+    @property
+    def name(self) -> str:
+        return "directional_derivative"
+
+    @property
+    def n_directions(self) -> int:
+        return int(len(self.directions))
+
+    @property
+    def dim(self) -> int:
+        return int(self.directions.shape[1])
+
+    def validate_collocation_points(self, collocation_points: np.ndarray) -> None:
+        points = np.asarray(collocation_points, dtype=float)
+        if points.ndim != 2:
+            raise ValueError(
+                "DirectionalDerivativeFunctional collocation_points must have shape (n, d)."
+            )
+        if points.shape != self.directions.shape:
+            raise ValueError(
+                "DirectionalDerivativeFunctional collocation_points shape "
+                f"{points.shape} must match directions shape {self.directions.shape}."
+            )
+
+    def restrict(self, indices) -> DirectionalDerivativeFunctional:
+        idx = _as_1d_integer_array(np.asarray(indices), name="indices")
+        if idx.size == 0:
+            raise ValueError("indices must contain at least one index.")
+        if np.any(idx < 0) or np.any(idx >= len(self.directions)):
+            raise IndexError(
+                f"indices must be in [0, {len(self.directions)})."
+            )
+        return DirectionalDerivativeFunctional(self.directions[idx])
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.name,
+            "n_directions": self.n_directions,
+            "dim": self.dim,
+        }
 
 
 @dataclass(frozen=True)
@@ -172,6 +307,51 @@ def second_order_elliptic_functional(
     terms = [FunctionalTerm(-diffusion, LaplacianFunctional())]
     if reaction != 0.0:
         terms.append(FunctionalTerm(reaction, ValueFunctional()))
+    return LinearCombinationFunctional(tuple(terms))
+
+
+def _validated_normals(normals) -> np.ndarray:
+    arr = _as_valid_finite_point_matrix(normals, name="normals")
+    if len(arr) == 0:
+        raise ValueError("normals must contain at least one vector.")
+    if np.any(np.all(arr == 0.0, axis=1)):
+        raise ValueError("normals must be nonzero.")
+    return arr
+
+
+def neumann_functional(normals) -> DirectionalDerivativeFunctional:
+    """Return the Neumann functional ``d_n u(x_i) = n_i . grad u(x_i)``.
+
+    Normal vectors are validated as finite and nonzero and are preserved as
+    supplied without implicit normalization.
+    """
+    return DirectionalDerivativeFunctional(_validated_normals(normals))
+
+
+def robin_functional(
+    normals,
+    *,
+    alpha: float = 1.0,
+    beta: float = 1.0,
+) -> LinearCombinationFunctional:
+    """Return the constant-coefficient Robin functional ``alpha * u + beta * d_n u``."""
+    alpha_val = float(alpha)
+    beta_val = float(beta)
+    if not np.isfinite(alpha_val):
+        raise ValueError("alpha must be finite.")
+    if not np.isfinite(beta_val):
+        raise ValueError("beta must be finite.")
+    if alpha_val == 0.0 and beta_val == 0.0:
+        raise ValueError("At least one of alpha and beta must be nonzero.")
+
+    validated_normals = _validated_normals(normals)
+    terms: list[FunctionalTerm] = []
+    if alpha_val != 0.0:
+        terms.append(FunctionalTerm(alpha_val, ValueFunctional()))
+    if beta_val != 0.0:
+        terms.append(
+            FunctionalTerm(beta_val, DirectionalDerivativeFunctional(validated_normals))
+        )
     return LinearCombinationFunctional(tuple(terms))
 
 

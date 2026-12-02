@@ -7,12 +7,15 @@ import pytest
 from grekic.collocation import (
     CollocationCondition,
     CollocationData,
+    DirectionalDerivativeFunctional,
     FunctionalConditions,
     FunctionalTerm,
     LaplacianFunctional,
     LinearCombinationFunctional,
     LinearFunctional,
     ValueFunctional,
+    neumann_functional,
+    robin_functional,
     second_order_elliptic_functional,
 )
 
@@ -293,3 +296,61 @@ def test_linear_combination_functional_rejects_invalid_terms():
         FunctionalTerm(np.inf, ValueFunctional())
     with pytest.raises(TypeError, match="must be a LinearFunctional"):
         FunctionalTerm(1.0, object())
+
+
+def test_directional_derivative_functional_owns_immutable_directions_and_restricts():
+    raw_directions = np.array([[2.0, 0.0], [0.0, -3.0], [1.0, 1.0]])
+    functional = DirectionalDerivativeFunctional(raw_directions)
+    raw_directions[0, 0] = 99.0
+
+    assert isinstance(functional, LinearFunctional)
+    assert functional.name == "directional_derivative"
+    assert functional.n_directions == 3
+    assert functional.dim == 2
+    assert functional.directions.flags.writeable is False
+    np.testing.assert_array_equal(
+        functional.directions,
+        [[2.0, 0.0], [0.0, -3.0], [1.0, 1.0]],
+    )
+    functional.validate_collocation_points(np.zeros((3, 2)))
+    with pytest.raises(ValueError, match="must match directions shape"):
+        functional.validate_collocation_points(np.zeros((2, 2)))
+
+    restricted = functional.restrict([2, 0])
+    assert isinstance(restricted, DirectionalDerivativeFunctional)
+    np.testing.assert_array_equal(restricted.directions, [[1.0, 1.0], [2.0, 0.0]])
+    json.dumps(functional.to_dict(), allow_nan=False)
+
+
+def test_neumann_and_robin_functionals_preserve_normals_and_validate():
+    normals = np.array([[2.0, 0.0], [0.0, 3.0]])
+    neumann = neumann_functional(normals)
+    assert isinstance(neumann, DirectionalDerivativeFunctional)
+    np.testing.assert_array_equal(neumann.directions, normals)
+
+    robin = robin_functional(normals, alpha=1.5, beta=0.5)
+    assert isinstance(robin, LinearCombinationFunctional)
+    assert len(robin.terms) == 2
+    assert robin.terms[0] == FunctionalTerm(1.5, ValueFunctional())
+    assert robin.terms[1].coefficient == 0.5
+    assert robin.terms[1].functional == neumann
+
+    data = CollocationData((
+        FunctionalConditions(
+            name="robin_bc",
+            collocation_points=np.array([[1.0, 0.0], [0.0, 1.0]]),
+            targets=np.array([0.0, 1.0]),
+            functional=robin,
+        ),
+    ))
+    cond = data.condition(1)
+    assert isinstance(cond.functional, LinearCombinationFunctional)
+    np.testing.assert_array_equal(
+        cond.functional.terms[1].functional.directions,
+        [[0.0, 3.0]],
+    )
+
+    with pytest.raises(ValueError, match="nonzero"):
+        neumann_functional(np.array([[0.0, 0.0], [1.0, 0.0]]))
+    with pytest.raises(ValueError, match="At least one of alpha and beta"):
+        robin_functional(normals, alpha=0.0, beta=0.0)

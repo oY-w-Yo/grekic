@@ -57,6 +57,7 @@ def test_value_collocation_process_equals_grek_interpolator(rule_name):
         model_selection_rule=model.model_selection_rule,
         max_terms=max_centers,
         power_tol=power_tol,
+        retain_fit_state=True,
     ).fit(data)
     retained_state = collocator.retained_state_
 
@@ -100,11 +101,15 @@ def test_value_collocation_process_equals_grek_interpolator(rule_name):
         collocator.selected_condition_indices_,
         model.retained_state_.selected_candidate_indices,
     )
-    np.testing.assert_array_equal(
+    np.testing.assert_allclose(
         collocator.evaluate(ValueFunctional(), X_query),
         model.predict(X_query),
+        rtol=1e-14,
+        atol=1e-14,
     )
-    np.testing.assert_array_equal(
+    np.testing.assert_allclose(
         collocator.predict(X_query),
         model.predict(X_query),
+        rtol=1e-14,
+        atol=1e-14,
     )

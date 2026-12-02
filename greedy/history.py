@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -36,7 +36,22 @@ class GreedyStepRecord:
     condition_number: Optional[float] = None  # λ_max/λ_min of K(C, C) after update.
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return {
+            "iteration": self.iteration,
+            "n_selected": self.n_selected,
+            "selected_candidate_index": self.selected_candidate_index,
+            "selection_rule_name": self.selection_rule_name,
+            "selection_score": self.selection_score,
+            "selection_log_score": self.selection_log_score,
+            "selected_abs_residual": self.selected_abs_residual,
+            "selected_power": self.selected_power,
+            "normalizer": self.normalizer,
+            "coefficient": self.coefficient,
+            "residual_rmse": self.residual_rmse,
+            "residual_max": self.residual_max,
+            "power_max": self.power_max,
+            "condition_number": self.condition_number,
+        }
 
 
 @dataclass
