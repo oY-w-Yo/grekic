@@ -196,6 +196,7 @@ def compute_newton_basis_values(
     selected_candidate_index: int,
     raw_column,
     power_tol: float,
+    validate_column: bool = True,
 ) -> tuple[int, float, np.ndarray]:
     """Orthogonalize and normalize one generalized-kernel column."""
     idx = validate_index_range(
@@ -214,12 +215,15 @@ def compute_newton_basis_values(
             f"<= power_tol={float(power_tol):.6e}."
         )
 
-    basis_values = _as_1d_finite_array(raw_column, name="raw_column").copy()
-    if len(basis_values) != len(state.residual):
-        raise ValueError(
-            "raw_column length must match the number of candidates; "
-            f"got {len(basis_values)} and {len(state.residual)}."
-        )
+    if validate_column:
+        basis_values = _as_1d_finite_array(raw_column, name="raw_column").copy()
+        if len(basis_values) != len(state.residual):
+            raise ValueError(
+                "raw_column length must match the number of candidates; "
+                f"got {len(basis_values)} and {len(state.residual)}."
+            )
+    else:
+        basis_values = np.asarray(raw_column, dtype=float)
     k = int(state.n_selected)
     if k > 0:
         old_values_at_selected = state.basis_values[idx, :k]
@@ -284,6 +288,8 @@ def run_greedy_process(
             state.selected_candidate_indices[: state.n_selected]
         ] = True
 
+    select_fn = getattr(point_selection_rule, "_select_validated", point_selection_rule.select)
+
     for _iteration in range(max_steps):
         if state.n_selected == n_candidates:
             stop_reason = STOP_ALL_CANDIDATES
@@ -292,7 +298,7 @@ def run_greedy_process(
         abs_residual = np.abs(state.residual)
         power_candidates = np.sqrt(np.maximum(state.power_candidates_sq, 0.0))
 
-        selection = point_selection_rule.select(
+        selection = select_fn(
             abs_residual,
             power_candidates,
             selected_mask,

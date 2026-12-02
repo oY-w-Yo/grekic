@@ -684,10 +684,15 @@ class RBFKernel(Kernel):
                 chunk_size = int(raw)
 
         if chunk_size is None:
-            memory_mb = float(os.environ.get("VKOGA_EVAL_PROD_MEMORY_MB", "256"))
+            raw_mem = (
+                os.environ.get("GREKIC_EVAL_PROD_MEMORY_MB", "").strip()
+                or os.environ.get("VKOGA_EVAL_PROD_MEMORY_MB", "").strip()
+                or "64"
+            )
+            memory_mb = float(raw_mem)
             budget_bytes = int(memory_mb * 1024 * 1024 * 0.8)  # 80 % headroom
-            # Each row of the distance intermediate costs m * d * 8 bytes.
-            bytes_per_row = max(m * d * 8, 1)
+            # Peak intermediates inside eval() hold up to ~5 (chunk, m) float arrays.
+            bytes_per_row = max(m * 8 * 5, 1)
             chunk_size = int(budget_bytes // bytes_per_row)
 
         if chunk_size is not None:
@@ -695,17 +700,12 @@ class RBFKernel(Kernel):
 
         # ---- evaluate ----
         if chunk_size is None or chunk_size >= n:
-            return self.evaluate_distances(
-                pairwise_distance(X_arr, Y_arr, metric=self.distance_metric)
-            ) @ v_arr
+            return self.eval(X_arr, Y_arr) @ v_arr
 
         out = np.empty(n, dtype=float)
         for start in range(0, n, chunk_size):
             end = min(start + chunk_size, n)
-            r_chunk = pairwise_distance(
-                X_arr[start:end], Y_arr, metric=self.distance_metric,
-            )
-            out[start:end] = self.evaluate_distances(r_chunk) @ v_arr
+            out[start:end] = self.eval(X_arr[start:end], Y_arr) @ v_arr
         return out
 
     def diagonal(self, X) -> np.ndarray:
@@ -737,6 +737,13 @@ class GaussianKernel(RBFKernel):
     @property
     def name(self) -> str:
         return "gaussian"
+
+    def eval(self, X, Y) -> np.ndarray:
+        if self.distance_metric == "euclidean":
+            r_sq = pairwise_squared_euclidean_distance(X, Y)
+            r_sq *= -self.gamma
+            return np.exp(r_sq, out=r_sq)
+        return super().eval(X, Y)
 
     def evaluate_distances(self, r) -> np.ndarray:
         r_arr = np.asarray(r, dtype=float)

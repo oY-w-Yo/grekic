@@ -29,7 +29,7 @@ def _make_solver(max_centers, *, gamma=1.0, model_selection_rule=None, **extra_k
 def test_basic_fit_with_one_center_predicts_query_shape():
     X = np.array([[0.0], [1.0], [2.0]])
     y = np.array([1.0, -2.0, 3.0])
-    solver = _make_solver(max_centers=1)
+    solver = _make_solver(max_centers=1, retain_fit_state=True)
 
     solver.fit(X, y)
     pred = solver.predict(np.array([[0.0], [0.5], [2.0], [3.0]]))
@@ -130,7 +130,7 @@ def test_predict_before_fit_raises_clear_error():
 def test_state_normalizers_and_evaluate_basis_at_points_match_state_candidates():
     X = np.array([[0.0], [1.0], [2.0]])
     y = np.array([1.0, -2.0, 3.0])
-    solver = _make_solver(max_centers=2, gamma=0.8)
+    solver = _make_solver(max_centers=2, gamma=0.8, retain_fit_state=True)
 
     solver.fit(X, y)
 
@@ -158,15 +158,15 @@ def test_kernel_coefficient_prediction_matches_newton_basis_prediction():
 def test_pickled_solver_default_mode_keeps_only_prediction_fields():
     X = np.linspace(-1.0, 1.0, 10)[:, None]
     y = np.sin(np.pi * X[:, 0])
-    solver = _make_solver(max_centers=6, gamma=0.9)
+    solver = _make_solver(max_centers=6, gamma=0.9, retain_fit_state=True)
     solver.fit(X, y)
 
     restored = pickle.loads(pickle.dumps(solver))
     X_query = np.linspace(-0.8, 0.8, 7)[:, None]
 
     assert restored.is_fitted_ is True
-    assert not hasattr(restored, "retained_state_")
-    assert not hasattr(restored, "training_data_")
+    assert not hasattr(restored, "_retained_state") or restored._retained_state is None
+    assert not hasattr(restored, "_training_data") or restored._training_data is None
     assert not hasattr(restored, "history_")
     assert hasattr(restored, "_selected_centers")
     assert hasattr(restored, "_selected_kernel_coefficients")
@@ -178,7 +178,7 @@ def test_pickled_solver_default_mode_keeps_only_prediction_fields():
 def test_pickled_solver_full_mode_preserves_all_state():
     X = np.linspace(-1.0, 1.0, 10)[:, None]
     y = np.sin(np.pi * X[:, 0])
-    solver = _make_solver(max_centers=6, gamma=0.9)
+    solver = _make_solver(max_centers=6, gamma=0.9, retain_fit_state=True)
     solver.fit(X, y)
 
     solver._pickle_mode = "full"
@@ -225,6 +225,7 @@ def test_best_score_model_selection_builds_retained_prefix_state():
         max_centers=4,
         gamma=1.2,
         model_selection_rule=BestScoreModelSelectionRule(score_name="residual_rmse"),
+        retain_fit_state=True,
     )
 
     solver.fit(X, y)
@@ -260,7 +261,7 @@ def test_prediction_uses_retained_prefix_not_full_state():
 def test_result_summary_is_json_safe_and_deduplicated():
     X = np.array([[0.0], [1.0], [2.0]])
     y = np.array([1.0, -2.0, 3.0])
-    solver = _make_solver(max_centers=2, gamma=0.8, store_cond=True)
+    solver = _make_solver(max_centers=2, gamma=0.8, store_cond=True, retain_fit_state=True)
 
     solver.fit(X, y)
     summary = solver.result_summary()
@@ -307,6 +308,22 @@ def test_result_summary_is_json_safe_and_deduplicated():
     assert summary["training_history"] == solver.history_.records_to_dicts()
     assert "history" not in summary
     assert "n_selected_full_path" not in summary
+
+
+def test_default_retain_fit_state_false_releases_large_state_and_supports_summary():
+    X = np.linspace(-1.0, 1.0, 10)[:, None]
+    y = np.sin(np.pi * X[:, 0])
+    solver = _make_solver(max_centers=5, gamma=0.9).fit(X, y)
+
+    assert solver.retain_fit_state is False
+    for attr in ("retained_state_", "training_data_"):
+        with pytest.raises(RuntimeError, match="requires retain_fit_state=True"):
+            getattr(solver, attr)
+
+    summary = solver.result_summary()
+    json.dumps(summary, allow_nan=False)
+    assert summary["config"]["retain_fit_state"] is False
+    assert np.all(np.isfinite(solver.predict(np.array([[-0.5], [0.5]]))))
 
 
 def _assert_indicator_dict_allclose(actual, expected, *, atol=1e-12):

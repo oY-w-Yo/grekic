@@ -237,6 +237,7 @@ class GreKCollocator:
                     * condition_scales[selected_index]
                 ),
                 power_tol=self.power_tol,
+                validate_column=False,
             ),
         )
         selection = self.model_selection_rule.select(

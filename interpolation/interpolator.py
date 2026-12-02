@@ -98,9 +98,14 @@ class GreedySolverState(GreedyState):
 
     # ----- Post-fit construction -----
 
-    def slice_prefix(self, n_selected: int) -> "GreedySolverState":
+    def slice_prefix(
+        self,
+        n_selected: int,
+        *,
+        copy_basis: bool = True,
+    ) -> "GreedySolverState":
         """Construct a retained prefix state from a full greedy path state."""
-        return super().slice_prefix(n_selected)
+        return super().slice_prefix(n_selected, copy_basis=copy_basis)
 
     # ----- Coefficient conversion -----
 
@@ -144,6 +149,7 @@ class GreKInterpolator:
     verbose: bool = False
     report_every: int = 10
     store_cond: bool = False
+    retain_fit_state: bool = False
 
     def __post_init__(self) -> None:
         self.max_centers = validate_positive_int(self.max_centers, name="max_centers")
@@ -154,6 +160,8 @@ class GreKInterpolator:
         self.residual_tol = float(self.residual_tol)
         if not np.isfinite(self.residual_tol) or self.residual_tol < 0.0:
             raise ValueError("residual_tol must be finite and >= 0.")
+        if type(self.retain_fit_state) is not bool:
+            raise TypeError("retain_fit_state must be a bool.")
         self.verbose = bool(self.verbose)
         self.is_fitted_ = False
         self.n_selected_ = 0
@@ -161,6 +169,10 @@ class GreKInterpolator:
         self.stop_reason_ = "not_fitted"
         self._selected_kernel_coefficients: np.ndarray | None = None
         self._selected_centers: np.ndarray | None = None
+        self._selected_candidate_indices: np.ndarray | None = None
+        self._retained_state: GreedySolverState | None = None
+        self._training_data: TrainingData | None = None
+        self._data_summary: Dict[str, Any] | None = None
         self._predict_wall_time_sec: float | None = None
         self._predict_n_points: int | None = None
 
@@ -198,12 +210,13 @@ class GreKInterpolator:
             state["_model_selection_rule_name"] = state["model_selection_rule"].rule_name
 
         predict_keys = {
-            "is_fitted_", "n_selected_",
+            "is_fitted_", "n_selected_", "n_selected_full_", "retained_iteration_",
             "kernel",
             "_selected_centers", "_selected_kernel_coefficients",
+            "_selected_candidate_indices",
             "_fit_time_sec", "stop_reason_",
             # config（小体积，便于反序列化后查看求解器配置）
-            "max_centers", "power_tol", "residual_tol", "store_cond",
+            "max_centers", "power_tol", "residual_tol", "store_cond", "retain_fit_state",
             "_point_selection_rule_name", "_model_selection_rule_name",
         }
         return {k: state[k] for k in predict_keys if k in state}
@@ -213,6 +226,27 @@ class GreKInterpolator:
             raise RuntimeError(
                 f"GreKInterpolator.{method_name}() called before fit()."
             )
+
+    def _require_fit_state(self, attr_name: str) -> None:
+        self._require_fitted(method_name=attr_name)
+        if not self.retain_fit_state:
+            raise RuntimeError(
+                f"GreKInterpolator.{attr_name} requires retain_fit_state=True."
+            )
+
+    @property
+    def training_data_(self) -> TrainingData:
+        """Validated training data (requires ``retain_fit_state=True``)."""
+        self._require_fit_state(attr_name="training_data_")
+        assert self._training_data is not None
+        return self._training_data
+
+    @property
+    def retained_state_(self) -> GreedySolverState:
+        """Retained greedy Newton-basis state (requires ``retain_fit_state=True``)."""
+        self._require_fit_state(attr_name="retained_state_")
+        assert self._retained_state is not None
+        return self._retained_state
 
     def _print_fit_started(self, training_data: TrainingData) -> None:
         if not self.verbose:
@@ -240,13 +274,19 @@ class GreKInterpolator:
     def _print_fit_finished(self) -> None:
         if not self.verbose:
             return
-        residual_rmse = float(np.sqrt(np.mean(self.retained_state_.residual**2)))
+        residual_rmse = (
+            float(self.history_.records[self.retained_iteration_ - 1].residual_rmse)
+            if self.retained_iteration_ > 0
+            else float(np.sqrt(np.mean(self._retained_state.residual**2)))
+            if self._retained_state is not None
+            else 0.0
+        )
         print(
             "[GreKInterpolator] finished "
             f"stop_reason={self.stop_reason_} "
             f"n_selected_full={self.n_selected_full_} "
             f"retained_iteration={self.retained_iteration_} "
-            f"retained_centers={self.retained_state_.selected_candidate_indices.size} "
+            f"retained_centers={self.n_selected_} "
             f"retained_residual_rmse={residual_rmse:.6e}"
         )
 
@@ -270,6 +310,7 @@ class GreKInterpolator:
             selected_candidate_index=idx,
             raw_column=raw_column,
             power_tol=self.power_tol,
+            validate_column=False,
         )
 
     def fit(
@@ -325,24 +366,32 @@ class GreKInterpolator:
         stop_reason = process_result.stop_reason
 
         # --- 3. Model selection & teardown ---
-        self.training_data_ = training_data
         self.history_ = history
         model_selection_result = self.model_selection_rule.select(
             self.history_.records_to_dicts()
         )
-        self.retained_iteration_ = int(model_selection_result.retained_iteration)
-        retained_state = state.slice_prefix(
-            self.retained_iteration_,
+        retained_iter = int(model_selection_result.retained_iteration)
+        self.retained_iteration_ = retained_iter
+        selected_indices = state.selected_candidate_indices[:retained_iter].copy()
+        self._selected_candidate_indices = selected_indices
+        self._selected_kernel_coefficients = state.representer_coefficients(
+            retained_iter
         )
-        self._selected_kernel_coefficients = retained_state.kernel_coefficients()
-        self._selected_centers = training_data.X_candidates[
-            retained_state.selected_candidate_indices
-        ].copy()
+        self._selected_centers = training_data.X_candidates[selected_indices].copy()
+        self._data_summary = training_data.to_dict()
+        if self.retain_fit_state:
+            self._training_data = training_data
+            self._retained_state = state.slice_prefix(
+                retained_iter,
+                copy_basis=False,
+            )
+        else:
+            self._training_data = None
+            self._retained_state = None
         self.stop_reason_ = stop_reason
         self.is_fitted_ = True
         self.n_selected_full_ = int(state.n_selected)
-        self.n_selected_ = int(retained_state.selected_candidate_indices.shape[0])
-        self.retained_state_ = retained_state
+        self.n_selected_ = int(selected_indices.shape[0])
         self._fit_time_sec = time.perf_counter() - _t0
         self._print_fit_finished()
         return self
@@ -484,7 +533,7 @@ class GreKInterpolator:
         """
         self._require_fitted(method_name="result_summary")
         selected_indices = [
-            int(index) for index in self.retained_state_.selected_candidate_indices
+            int(index) for index in self._selected_candidate_indices
         ]
         coeffs = np.asarray(self._selected_kernel_coefficients, dtype=float)
         abs_coeffs = np.abs(coeffs)
@@ -501,15 +550,13 @@ class GreKInterpolator:
                 )
 
         return {
-            "data": {
-                "n_training_points": int(self.training_data_.n_training_points),
-                "dim": int(self.training_data_.dim),
-            },
+            "data": self._data_summary,
             "solver_type": "GreKInterpolator",
             "config": {
                 "max_centers": int(self.max_centers),
                 "power_tol": _json_safe_float(self.power_tol),
                 "residual_tol": _json_safe_float(self.residual_tol),
+                "retain_fit_state": bool(self.retain_fit_state),
                 "kernel": self.kernel.to_dict(),
                 "point_selection": self.point_selection_rule.to_dict(),
                 "model_selection": self.model_selection_rule.to_dict(),

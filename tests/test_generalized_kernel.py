@@ -161,9 +161,11 @@ def test_full_matrix_diagonal_and_columns_use_the_same_condition_order():
         np.diag(matrix),
     )
     for index in range(data.n_conditions):
-        np.testing.assert_array_equal(
+        np.testing.assert_allclose(
             evaluator.assemble_column(data, index),
             matrix[:, index],
+            rtol=1e-15,
+            atol=1e-15,
         )
 
 

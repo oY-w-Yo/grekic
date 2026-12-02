@@ -147,12 +147,20 @@ class BetaGreedyPointSelectionRule:
         if np.any(abs_residual_arr < 0.0) or np.any(power_arr < 0.0):
             raise ValueError("abs_residual and power must be non-negative.")
 
-        available = ~selected_mask_arr
-        if not np.any(available):
+        if np.all(selected_mask_arr):
             raise ValueError(
                 "Cannot select a candidate because "
                 "all candidates are already selected."
             )
+        return self._select_validated(abs_residual_arr, power_arr, selected_mask_arr)
+
+    def _select_validated(
+        self,
+        abs_residual_arr: np.ndarray,
+        power_arr: np.ndarray,
+        selected_mask_arr: np.ndarray,
+    ) -> PointSelectionResult:
+        available = ~selected_mask_arr
 
         # Fast path for pure f-greedy (beta=1) and p-greedy (beta=0):
         # argmax of |r| or P matches log-score argmax without array-wide log().

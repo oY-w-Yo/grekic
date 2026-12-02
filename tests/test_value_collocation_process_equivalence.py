@@ -50,6 +50,7 @@ def test_value_collocation_process_equals_grek_interpolator(rule_name):
         point_selection_rule=point_selection_rule_from_config(rule_name),
         max_centers=max_centers,
         power_tol=power_tol,
+        retain_fit_state=True,
     ).fit(X, y)
     collocator = GreKCollocator(
         generalized_kernel_evaluator=generalized_kernel_evaluator,

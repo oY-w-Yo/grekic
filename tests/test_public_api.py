@@ -45,12 +45,14 @@ def test_grek_interpolator_constructor_signature():
         "verbose",
         "report_every",
         "store_cond",
+        "retain_fit_state",
     ]
     assert parameters["power_tol"].default == 1e-14
     assert parameters["residual_tol"].default == 0.0
     assert parameters["verbose"].default is False
     assert parameters["report_every"].default == 10
     assert parameters["store_cond"].default is False
+    assert parameters["retain_fit_state"].default is False
 
 
 def test_grek_interpolator_fit_and_predict_signatures():
@@ -68,7 +70,12 @@ def test_grek_interpolator_fit_and_predict_signatures():
 def test_fitted_interpolator_keeps_public_result_surface():
     X = np.array([[-1.0], [0.0], [1.0]])
     y = np.array([-0.5, 1.0, 0.25])
-    solver = _solver()
+    solver = GreKInterpolator(
+        kernel=_solver().kernel,
+        point_selection_rule=_solver().point_selection_rule,
+        max_centers=_solver().max_centers,
+        retain_fit_state=True,
+    )
 
     returned = solver.fit(X, y)
 
