@@ -52,6 +52,9 @@ def pairwise_squared_euclidean_distance(X, Y) -> np.ndarray:
     dist_sq *= -2.0                                          # in-place
     dist_sq += x_sq                                          # in-place broadcast
     dist_sq += y_sq                                          # in-place broadcast
+    # Gram cancellation can leave positive residuals even for self-distances.
+    if X_arr is Y_arr or np.array_equal(X_arr, Y_arr):
+        np.fill_diagonal(dist_sq, 0.0)
     # Roundoff can make theoretically zero squared distances slightly negative.
     return np.maximum(dist_sq, 0.0, out=dist_sq)
 
