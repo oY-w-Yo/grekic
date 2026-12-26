@@ -13,6 +13,8 @@ from grekic.kernel import (
     GaussianKernel,
     Matern32Kernel,
     Matern52Kernel,
+    Matern72Kernel,
+    Matern92Kernel,
     PolynomialKernel,
     kernel_from_config,
 )
@@ -473,6 +475,8 @@ def test_non_gaussian_bilaplacian_not_implemented_for_now():
     [
         GaussianKernel(gamma=1.3),
         Matern52Kernel(gamma=1.7),
+        Matern72Kernel(gamma=1.7),
+        Matern92Kernel(gamma=1.7),
     ],
 )
 def test_smooth_rbf_directional_and_bilaplacian_derivatives_match_finite_differences(kernel):
@@ -579,6 +583,8 @@ def test_smooth_rbf_directional_and_bilaplacian_derivatives_match_finite_differe
     [
         GaussianKernel(gamma=1.3),
         Matern52Kernel(gamma=1.7),
+        Matern72Kernel(gamma=1.7),
+        Matern92Kernel(gamma=1.7),
     ],
 )
 def test_smooth_rbf_coincident_points_and_symmetry(kernel):

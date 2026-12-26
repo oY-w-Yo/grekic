@@ -14,6 +14,8 @@ from grekic import (
     LinearCombinationFunctional,
     LinearFunctional,
     Matern52Kernel,
+    Matern72Kernel,
+    Matern92Kernel,
     ValueFunctional,
     point_selection_rule_from_config,
     robin_functional,
@@ -359,6 +361,8 @@ def test_constant_elliptic_diagonal_uses_full_functional_pairing():
     [
         GaussianKernel(gamma=1.2),
         Matern52Kernel(gamma=1.6),
+        Matern72Kernel(gamma=1.6),
+        Matern92Kernel(gamma=1.6),
     ],
 )
 def test_vectorized_diagonals_and_shared_combinations_match_reference(kernel):

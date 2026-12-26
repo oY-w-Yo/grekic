@@ -1059,6 +1059,160 @@ class Matern52Kernel(MaternKernel):
 
 
 @dataclass(frozen=True, kw_only=True)
+class Matern72Kernel(MaternKernel):
+    """Matérn 7/2 kernel with gamma as inverse length scale.
+
+    ``K(r) = (1 + gamma*r + 2*(gamma*r)^2/5 + (gamma*r)^3/15) * exp(-gamma*r)``
+    """
+
+    @property
+    def name(self) -> str:
+        return "matern72"
+
+    def evaluate_distances(self, r) -> np.ndarray:
+        r_arr = np.asarray(r, dtype=float)
+        a = self.gamma * r_arr
+        a2 = a * a
+        return (1.0 + a + 0.4 * a2 + (a2 * a) / 15.0) * np.exp(-a)
+
+    def evaluate_distances_gradient(self, r) -> np.ndarray:
+        r_arr = np.asarray(r, dtype=float)
+        g = self.gamma
+        a = g * r_arr
+        return -g * a / 5.0 * (1.0 + a + (a * a) / 3.0) * np.exp(-a)
+
+    def evaluate_distances_laplacian(self, r) -> np.ndarray:
+        r_arr = np.asarray(r, dtype=float)
+        g = self.gamma
+        a = g * r_arr
+        return -g * g / 5.0 * (1.0 + a - (a * a * a) / 3.0) * np.exp(-a)
+
+    def _radial_derivatives(self, r_sq: np.ndarray, *, max_order: int) -> tuple[np.ndarray, ...]:
+        g = self.gamma
+        a = g * np.sqrt(r_sq)
+        a2 = a * a
+        a3 = a2 * a
+        exp_neg_a = np.exp(-a)
+        phi_0 = (1.0 + a + 0.4 * a2 + a3 / 15.0) * exp_neg_a
+        if max_order == 0:
+            return (phi_0,)
+        g2 = g * g
+        phi_1 = -(g2 / 5.0) * (1.0 + a + a2 / 3.0) * exp_neg_a
+        if max_order == 1:
+            return (phi_0, phi_1)
+        g4_fifteen = (g2 * g2) / 15.0
+        phi_2 = g4_fifteen * (1.0 + a) * exp_neg_a
+        if max_order == 2:
+            return (phi_0, phi_1, phi_2)
+        two_s_phi_3 = -g4_fifteen * a2 * exp_neg_a
+        if max_order == 3:
+            return (phi_0, phi_1, phi_2, two_s_phi_3)
+        four_s2_phi_4 = g4_fifteen * a3 * exp_neg_a
+        return (phi_0, phi_1, phi_2, two_s_phi_3, four_s2_phi_4)
+
+    def get_params(self) -> Dict[str, Any]:
+        return {
+            "kernel_type": self.name,
+            "gamma": self.gamma,
+            "distance_metric": self.distance_metric,
+        }
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "kernel_type": self.name,
+            "name": self.name,
+            "family": "matern",
+            "formula": "(1 + gamma*r + 2*(gamma*r)^2/5 + (gamma*r)^3/15) * exp(-gamma*r)",
+            "parameter_convention": "gamma = inverse length scale",
+            "parameters": {
+                "gamma": self.gamma,
+                "distance_metric": self.distance_metric,
+            },
+        }
+
+
+@dataclass(frozen=True, kw_only=True)
+class Matern92Kernel(MaternKernel):
+    """Matérn 9/2 kernel with gamma as inverse length scale.
+
+    ``K(r) = (1 + gamma*r + 3*(gamma*r)^2/7 + 2*(gamma*r)^3/21 + (gamma*r)^4/105) * exp(-gamma*r)``
+    """
+
+    @property
+    def name(self) -> str:
+        return "matern92"
+
+    def evaluate_distances(self, r) -> np.ndarray:
+        r_arr = np.asarray(r, dtype=float)
+        a = self.gamma * r_arr
+        a2 = a * a
+        a3 = a2 * a
+        a4 = a2 * a2
+        return (1.0 + a + (3.0 / 7.0) * a2 + (2.0 / 21.0) * a3 + a4 / 105.0) * np.exp(-a)
+
+    def evaluate_distances_gradient(self, r) -> np.ndarray:
+        r_arr = np.asarray(r, dtype=float)
+        g = self.gamma
+        a = g * r_arr
+        a2 = a * a
+        return -g * a / 7.0 * (1.0 + a + 0.4 * a2 + (a2 * a) / 15.0) * np.exp(-a)
+
+    def evaluate_distances_laplacian(self, r) -> np.ndarray:
+        r_arr = np.asarray(r, dtype=float)
+        g = self.gamma
+        a = g * r_arr
+        a2 = a * a
+        a3 = a2 * a
+        a4 = a2 * a2
+        return -g * g / 7.0 * (1.0 + a + 0.2 * a2 - (2.0 / 15.0) * a3 - a4 / 15.0) * np.exp(-a)
+
+    def _radial_derivatives(self, r_sq: np.ndarray, *, max_order: int) -> tuple[np.ndarray, ...]:
+        g = self.gamma
+        a = g * np.sqrt(r_sq)
+        a2 = a * a
+        a3 = a2 * a
+        a4 = a2 * a2
+        exp_neg_a = np.exp(-a)
+        phi_0 = (1.0 + a + (3.0 / 7.0) * a2 + (2.0 / 21.0) * a3 + a4 / 105.0) * exp_neg_a
+        if max_order == 0:
+            return (phi_0,)
+        g2 = g * g
+        phi_1 = -(g2 / 7.0) * (1.0 + a + 0.4 * a2 + a3 / 15.0) * exp_neg_a
+        if max_order == 1:
+            return (phi_0, phi_1)
+        g4 = g2 * g2
+        phi_2 = (g4 / 35.0) * (1.0 + a + a2 / 3.0) * exp_neg_a
+        if max_order == 2:
+            return (phi_0, phi_1, phi_2)
+        g4_105 = g4 / 105.0
+        two_s_phi_3 = -g4_105 * a2 * (1.0 + a) * exp_neg_a
+        if max_order == 3:
+            return (phi_0, phi_1, phi_2, two_s_phi_3)
+        four_s2_phi_4 = g4_105 * a4 * exp_neg_a
+        return (phi_0, phi_1, phi_2, two_s_phi_3, four_s2_phi_4)
+
+    def get_params(self) -> Dict[str, Any]:
+        return {
+            "kernel_type": self.name,
+            "gamma": self.gamma,
+            "distance_metric": self.distance_metric,
+        }
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "kernel_type": self.name,
+            "name": self.name,
+            "family": "matern",
+            "formula": "(1 + gamma*r + 3*(gamma*r)^2/7 + 2*(gamma*r)^3/21 + (gamma*r)^4/105) * exp(-gamma*r)",
+            "parameter_convention": "gamma = inverse length scale",
+            "parameters": {
+                "gamma": self.gamma,
+                "distance_metric": self.distance_metric,
+            },
+        }
+
+
+@dataclass(frozen=True, kw_only=True)
 class PolynomialKernel(Kernel):
     """Polynomial kernel.
 
@@ -1128,10 +1282,14 @@ def kernel_from_config(kernel_type: str, **params) -> Kernel:
         return Matern32Kernel(**params)
     if key == "matern52":
         return Matern52Kernel(**params)
+    if key == "matern72":
+        return Matern72Kernel(**params)
+    if key == "matern92":
+        return Matern92Kernel(**params)
     if key == "polynomial":
         return PolynomialKernel(**params)
     raise ValueError(
         f"Unsupported kernel_type '{kernel_type}'. "
         "Supported kernel types: gaussian, matern32, "
-        "matern52, polynomial."
+        "matern52, matern72, matern92, polynomial."
     )
