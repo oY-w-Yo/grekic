@@ -1,73 +1,76 @@
 # GreKIC
 
-Greedy Kernel Interpolation and Generalized Collocation. Pure NumPy, with no
-scikit-learn dependency.
+GreKIC is a NumPy package for greedy kernel methods. Fit a function from
+point samples, solve a generalized interpolation problem with linear
+observations, or assemble and study the numerical components separately.
 
 ## Install
 
-Install directly from GitHub:
+Use Python 3.10 or later. From a checkout, install into the environment that
+runs your experiments.
 
 ```bash
-pip install git+https://github.com/oY-w-Yo/grekic.git
+python -m pip install -e .
 ```
 
-Or clone the repo and run from the project root:
+For an installation from the published repository, use
+`python -m pip install git+https://github.com/oY-w-Yo/grekic.git`. The only
+runtime dependency is NumPy. The source package lives in `src/grekic`.
+After upgrading an older editable checkout, reinstall it and check
+`python -c "import grekic; print(grekic.__file__)"`.
 
-```bash
-pip install -e .
-```
-
-After installation, `from grekic import GreKInterpolator` works from anywhere.
-
-## Quick start
+## Approximate a function
 
 ```python
 import numpy as np
-from grekic import GreKInterpolator, BetaGreedyPointSelectionRule, kernel_from_config
+from grekic import BetaGreedyPointSelectionRule, GaussianKernel, GreKInterpolator
 
-# training data
-X = np.random.randn(200, 3)
-y = np.sin(X[:, 0])
-
-# solver
+X = np.linspace(-1, 1, 101)[:, None]
+y = np.sin(3 * X[:, 0])
 model = GreKInterpolator(
-    kernel=kernel_from_config("matern32", gamma=1.0),
+    kernel=GaussianKernel(gamma=2.0),
     point_selection_rule=BetaGreedyPointSelectionRule(beta=1.0),
-    max_centers=50,
-)
-model.fit(X, y)
+    max_centers=20,
+    residual_max_tol=1e-8,
+).fit(X, y)
 
-# predict
-pred = model.predict(X)
-rmse = np.sqrt(np.mean((pred - y) ** 2))
-print(f"RMSE: {rmse:.6e}, centers: {model.n_selected_}")
+query = np.array([[-0.7], [0.15], [0.45]])
+prediction = model.predict(query)
+print(prediction, model.n_selected_, model.stop_reason_)
+print(model.result_summary()["model"]["quality"])
 ```
 
-For the detailed working usage note, see
-[`grekic_usage_note.md`](grekic_usage_note.md).
+Each successful step adds one representer to an ordered Newton basis.
+The default model rule keeps the earliest prefix with the smallest maximum
+training residual. `model.predict` evaluates that retained prefix. Request
+`KeepLastModelSelectionRule()` to use the terminal prefix.
 
-## Package structure
+If observations may repeat, [check or clean them explicitly](grekic_usage_note.md#checking-repeated-observations)
+before fitting. Both solvers preserve the supplied rows.
 
-- `kernel`: kernel families and differential evaluation
-- `utils`: validation and distance utilities
-- `greedy`: the shared greedy process, candidate selection, and model selection
-- `interpolation`: function-approximation data and `GreKInterpolator`
-- `collocation`: generalized functional data, functional kernels, and
-  `GreKCollocator`
+## Where to start
 
-The package root is the primary public import surface; module-specific imports
-use the `kernel`, `greedy`, `interpolation`, `collocation`, and `utils`
-subpackages.
-
-## Dependencies
-
-- Python >= 3.10
-- NumPy
+- [Using the solvers](grekic_usage_note.md#point-samples) covers preselected
+  observations, stopping, history and persistence.
+- [Generalized collocation](grekic_usage_note.md#generalized-collocation)
+  fits a value and a partial derivative at one site and checks the exact answer.
+- [Expansions](grekic_usage_note.md#independent-expansions) constructs kernel
+  sums and ordered orthonormal bases without training data.
+- [Extending GreKIC](grekic_usage_note.md#extension-points) explains
+  mathematical assumptions, user-defined rules and reusable components.
+- [Migration](grekic_usage_note.md#migration-from-the-flat-layout) lists
+  behavior changes relevant to existing experiments.
 
 ## Tests
 
-From the repository root, run:
-
 ```bash
-python -m pytest -q
+python -m pip install -e '.[test]'
+python -m pytest
+python -m pytest tests/unit
+python -m pytest tests/behavior
+python -m pytest -m "not slow"
 ```
+
+The default run includes the slower numerical checks. The
+[test guide](tests/README.md) lists the independent references and the
+scope of each group. Cross-package experiments have their own environments.
