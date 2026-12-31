@@ -1,33 +1,23 @@
 import numpy as np
 import pytest
 
-from grekic import GaussianKernel, GreKInterpolator, point_selection_rule_from_config
-from grekic.collocation import (
-    CollocationData,
-    FunctionalConditions,
+from grekic import (
+    GaussianKernel,
     GeneralizedKernelEvaluator,
-    GreKCollocator,
+    GreKInterpolator,
     ValueFunctional,
+    point_selection_rule_from_config,
 )
+from grekic.collocation import CollocationData, FunctionalConditions, GreKCollocator
 
 
 def _make_value_collocation_data(X, y):
     split = 4
     value = ValueFunctional()
     return CollocationData(
-        conditions=(
-            FunctionalConditions(
-                name="left_values",
-                collocation_points=X[:split],
-                targets=y[:split],
-                functional=value,
-            ),
-            FunctionalConditions(
-                name="right_values",
-                collocation_points=X[split:],
-                targets=y[split:],
-                functional=value,
-            ),
+        (
+            FunctionalConditions("left_values", X[:split], y[:split], value),
+            FunctionalConditions("right_values", X[split:], y[split:], value),
         )
     )
 
@@ -67,30 +57,17 @@ def test_value_collocation_process_equals_grek_interpolator(rule_name):
     assert collocator.n_selected_full_ == model.n_selected_full_
     assert collocator.history_.records_to_dicts() == model.history_.records_to_dicts()
     assert retained_state.n_selected == model.n_selected_
-    np.testing.assert_array_equal(
-        retained_state.selected_candidate_indices,
-        model.retained_state_.selected_candidate_indices,
-    )
-    np.testing.assert_array_equal(
-        retained_state.basis_values,
-        model.retained_state_.basis_values,
-    )
-    np.testing.assert_array_equal(
-        retained_state.newton_coefficients,
-        model.retained_state_.newton_coefficients,
-    )
-    np.testing.assert_array_equal(
-        retained_state.newton_normalizers,
-        model.retained_state_.newton_normalizers,
-    )
-    np.testing.assert_array_equal(
-        retained_state.residual,
-        model.retained_state_.residual,
-    )
-    np.testing.assert_array_equal(
-        retained_state.power_candidates_sq,
-        model.retained_state_.power_candidates_sq,
-    )
+    for field in (
+        "selected_candidate_indices",
+        "basis_values",
+        "newton_coefficients",
+        "newton_normalizers",
+        "residual",
+        "power_candidates_sq",
+    ):
+        np.testing.assert_array_equal(
+            getattr(retained_state, field), getattr(model.retained_state_, field), err_msg=field
+        )
 
     np.testing.assert_array_equal(
         collocator.selected_representer_coefficients_,
@@ -110,5 +87,33 @@ def test_value_collocation_process_equals_grek_interpolator(rule_name):
         collocator.predict(X_query),
         model.predict(X_query),
         rtol=1e-14,
+        atol=1e-14,
+    )
+
+
+def test_value_value_prediction_equals_grek_interpolator_prediction():
+    X = np.linspace(-1.0, 1.0, 9)[:, None]
+    y = np.sin(np.pi * X[:, 0])
+    X_query = np.linspace(-0.9, 0.9, 17)[:, None]
+    kernel = GaussianKernel(gamma=0.9)
+    model = GreKInterpolator(
+        kernel=kernel,
+        point_selection_rule=point_selection_rule_from_config("f_greedy"),
+        max_centers=6,
+    ).fit(X, y)
+    generalized_kernel_evaluator = GeneralizedKernelEvaluator(kernel)
+
+    value_matrix = generalized_kernel_evaluator.evaluate(
+        ValueFunctional(),
+        X_query,
+        ValueFunctional(),
+        model.selected_centers_,
+    )
+    functional_prediction = value_matrix @ model.selected_kernel_coefficients_
+
+    np.testing.assert_allclose(
+        functional_prediction,
+        model.predict(X_query),
+        rtol=0.0,
         atol=1e-14,
     )

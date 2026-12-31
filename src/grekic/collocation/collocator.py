@@ -13,7 +13,7 @@ from ..greedy.model_fitting import fit_greedy_model
 from ..greedy.model_selection import BaseModelSelectionRule, BestScoreModelSelectionRule
 from ..kernel.functionals import LinearFunctional, ObservationGroup, Observations
 from ..kernel.generalized_kernel import GeneralizedKernelEvaluator
-from ..utils.validation import _checked_result
+from ..utils.validation import _checked_result, _divide_by_scales
 from .conditions import CollocationData
 
 
@@ -80,7 +80,7 @@ class GreKCollocator(_Solver):
         diagonal = evaluator.assemble_diagonal(data)
         if type(evaluator) is not GeneralizedKernelEvaluator:
             diagonal = _checked_result(diagonal, (data.n_conditions,), "Generalized diagonal")
-        targets = data.targets
+        original_targets = targets = data.targets
         scales = None
         if normalize or config["normalize_selection_only"]:
             if not np.all(np.isfinite(diagonal)) or np.any(diagonal <= 0):
@@ -91,7 +91,7 @@ class GreKCollocator(_Solver):
             scales = np.sqrt(diagonal)
         if normalize:
             diagonal = np.ones_like(diagonal)
-            targets = targets / scales
+            targets = _divide_by_scales(targets, scales, name="Target normalization")
 
         def column(index):
             if type(evaluator) is GeneralizedKernelEvaluator:
@@ -112,15 +112,19 @@ class GreKCollocator(_Solver):
             column=column,
             scales=scales,
             normalize_conditions=normalize,
+            original_targets=original_targets,
             **options,
         )
         indices = result.selected_indices
         divisors = scales if normalize else np.ones(data.n_conditions)
         selected_scales = divisors[indices]
         observations = data.observations.restrict(indices)
-        expansion = KernelExpansion.from_generalized_kernel(
-            evaluator, observations, result.coefficients / selected_scales
-        )
+        coefficients = result.coefficients
+        if normalize:
+            coefficients = _divide_by_scales(
+                coefficients, selected_scales, name="Original representer coefficient"
+            )
+        expansion = KernelExpansion.from_generalized_kernel(evaluator, observations, coefficients)
 
         available = {group.name: group.n_conditions for group in data.conditions}
         counts = dict.fromkeys(available, 0)
@@ -142,6 +146,7 @@ class GreKCollocator(_Solver):
             _data_dim=data.dim,
             _collocation_data=data if config["retain_fit_state"] else None,
             _condition_scales=divisors if config["retain_fit_state"] else None,
+            _verification_scales=scales if config["retain_fit_state"] else None,
         )
         return self
 
@@ -152,7 +157,7 @@ class GreKCollocator(_Solver):
         groups, positions = [], []
         offset = 0
         for points, functional, _ in self._selected_groups:
-            groups.append(ObservationGroup(functional, points))
+            groups.append(ObservationGroup._from_bound(functional, points))
             positions.append(np.sort(by_group[offset : offset + len(points)]))
             offset += len(points)
         coefficients = self._selected_representer_coefficients / self._selected_condition_scales
@@ -190,6 +195,29 @@ class GreKCollocator(_Solver):
 
     def predict(self, collocation_points):
         return self._predict(collocation_points)
+
+    def _basis_scales(self, k):
+        return self._selected_condition_scales[:k]
+
+    def _prefix_expansion(self, terms, k, coeff):
+        raw = _divide_by_scales(
+            coeff, self._basis_scales(k), name="Prefix representer coefficient"
+        )
+        return KernelExpansion.from_generalized_kernel(
+            terms.backend, terms.observations.restrict(np.arange(k)), raw
+        )
+
+    def _verification_inputs(self):
+        data = self._collocation_data
+        observations = data.observations
+
+        def evaluate(expansion):
+            result = np.empty(observations.n_conditions)
+            for group, positions in zip(observations.groups, observations.positions):
+                result[positions] = expansion._evaluate_bound(Observations((group,)))
+            return result
+
+        return data.targets, evaluate, self._verification_scales
 
     def evaluate(self, functional: LinearFunctional, collocation_points):
         """Evaluate a functional without replacing the last point prediction record."""

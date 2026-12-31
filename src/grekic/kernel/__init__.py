@@ -29,16 +29,14 @@ from .functionals import (
     second_order_elliptic_functional,
 )
 from .generalized_kernel import GeneralizedKernelEvaluator
-from .kernels import (
+from .kernels import Kernel, KernelDifferentiableFunction
+from .radial_kernels import (
     GaussianKernel,
-    Kernel,
-    KernelDifferentiableFunction,
     Matern32Kernel,
     Matern52Kernel,
     Matern72Kernel,
     Matern92Kernel,
     MaternKernel,
-    PolynomialKernel,
     RBFKernel,
     kernel_from_config,
 )
@@ -67,7 +65,6 @@ __all__ = [
     "ObservationGroup",
     "Observations",
     "PartialDerivativeFunctional",
-    "PolynomialKernel",
     "ProductDifferentiableFunction",
     "RBFKernel",
     "ValueFunctional",

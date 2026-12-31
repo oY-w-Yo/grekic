@@ -59,53 +59,41 @@ def _squared_distance(x, y):
         return result
 
 
-def _pair_tiles(mask):
-    """Bound coordinate and index temporaries even for dense coincidences."""
-    if not mask.any():
-        return
-    row_count = max(1, (1 << 17) // mask.shape[1])
-    for start in range(0, len(mask), row_count):
-        rows, cols = np.nonzero(mask[start : start + row_count])
-        if rows.size:
-            yield rows + start, cols
-
-
-def _tiny_squared(x, y, rows, cols):
-    # Even (2**-1074 * 2**600)**2 is normal. Round to the requested
-    # scale only after accumulating all coordinates of each tiny pair.
-    squared = np.zeros(len(rows))
-    for i in range(x.shape[1]):
-        diff = np.ldexp(x[rows, i] - y[cols, i], 600)
-        squared += diff * diff
-    return squared
-
-
 def _distance(x, y, *, scale=1.0):
-    """Compute scale * norm(x-y), even when the squared norm exceeds range."""
+    """Euclidean distances in scaled units, independent of squared range."""
+    result = np.empty((len(x), len(y)))
+    if not result.size:
+        return result
     if scale == 0:
-        return np.zeros((len(x), len(y)))
-    result = _squared_distance(x, y)
-    small = result < np.finfo(float).tiny * x.shape[1]
-    large = np.isinf(result)
+        result.fill(0.0)
+        return result
+    # Bound the workspace for coordinate differences. Scaling by the largest
+    # component makes the norm homogeneous even when its square is out of range.
+    rows = max(1, (1 << 17) // y.size)
     with np.errstate(over="ignore", under="ignore"):
-        np.sqrt(result, out=result)
-        if scale != 1:
-            result *= scale
-        for rows, cols in _pair_tiles(small):
-            norm = np.sqrt(_tiny_squared(x, y, rows, cols))
-            mantissa, exponent = np.frexp(scale)
-            result[rows, cols] = np.ldexp(norm * mantissa, exponent - 600)
-        for rows, cols in _pair_tiles(large):
-            norm = np.zeros(len(rows))
-            for i in range(x.shape[1]):
-                a, b = x[rows, i], y[cols, i]
-                diff = a - b
-                overflow = np.isinf(diff)
-                diff *= scale
-                if scale < 1 and overflow.any():
-                    diff[overflow] = a[overflow] * scale - b[overflow] * scale
-                np.hypot(norm, diff, out=norm)
-            result[rows, cols] = norm
+        for start in range(0, len(x), rows):
+            points = x[start : start + rows, None, :]
+            delta = points - y
+            multiplier = scale
+            if scale < 1:
+                # Shrink before taking the norm, even when each difference
+                # fits but the length does not. Keep close coordinates paired.
+                overflow = np.isinf(delta)
+                delta *= scale
+                if overflow.any():
+                    np.copyto(delta, points * scale - y * scale, where=overflow)
+                multiplier = 1.0
+            if x.shape[1] == 1:
+                norm = np.abs(delta[..., 0])
+            elif x.shape[1] == 2:
+                norm = np.hypot(delta[..., 0], delta[..., 1])
+            else:
+                largest = np.max(np.abs(delta), axis=-1)
+                divisor = np.where((largest > 0) & np.isfinite(largest), largest, 1.0)
+                delta /= divisor[..., None]
+                norm = np.sqrt(np.einsum("...i,...i->...", delta, delta))
+                multiplier = multiplier * divisor
+            result[start : start + rows] = norm * multiplier
     return result
 
 
@@ -122,11 +110,7 @@ def _direction_projection(x, y, directions, *, second=False):
 def pairwise_squared_euclidean_distance(X, Y) -> np.ndarray:
     """Squared distances between rows of X and Y in binary64."""
     x, y = _point_pair(X, Y)
-    result = _squared_distance(x, y)
-    with np.errstate(under="ignore"):
-        for rows, cols in _pair_tiles(result < np.finfo(float).tiny * x.shape[1]):
-            result[rows, cols] = np.ldexp(_tiny_squared(x, y, rows, cols), -1200)
-    return result
+    return _squared_distance(x, y)
 
 
 def pairwise_euclidean_distance(X, Y) -> np.ndarray:

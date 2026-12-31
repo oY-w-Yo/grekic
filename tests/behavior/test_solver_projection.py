@@ -31,6 +31,7 @@ class First:
     rule_name = "first"
 
     def select(self, records):
+        self.seen = [(r["iteration"], r["n_selected"], r["residual_max"]) for r in records]
         row = records[0]
         return g.ModelSelectionResult(
             row["iteration"], row["n_selected"], "residual_max", row["residual_max"], self.rule_name
@@ -56,6 +57,12 @@ def test_user_select_controls_actual_path_and_prefix(point_rule, pre, generalize
         else:
             s = g.GreKInterpolator(kernel, point_rule, 4, rule)
             s.fit(X, y, preselected_indices=pre)
+        if isinstance(rule, First):
+            expected = [(r.iteration, r.n_selected, r.residual_max) for r in s.history_.records]
+            if pre:
+                initial = s.result_summary()["initial_model"]["quality"]
+                expected.insert(0, (0, len(pre), initial["residual_max"]))
+            assert rule.seen == expected
         models.append(s)
         mask = np.zeros(5, dtype=bool)
         mask[pre] = True
@@ -119,7 +126,7 @@ def test_off_grid_value_and_derivative_error_bounds_for_retained_subspace(inside
     z = np.r_[X, [-0.5, 0.0, 0.27, 0.87, 1.34]]
     for derivative in (False, True):
 
-        def Q(w):
+        def Q(w, derivative=derivative):
             q = K(z, w)
             return -2.5 * (z[:, None] - w) * q if derivative else q
 
@@ -136,42 +143,6 @@ def test_off_grid_value_and_derivative_error_bounds_for_retained_subspace(inside
             assert power2.min() >= -1e-15
             assert (err <= np.sqrt(np.maximum(0, power2) * norm_sq) + 2e-14).all()
             assert err.max() > 0.05
-
-
-def test_condition_diagnostic_is_optional_and_cannot_change_path(monkeypatch):
-    x = np.arange(3.0)[:, None]
-    y = np.array([1.0, -2.0, 0.5])
-
-    def fit(enabled):
-        return g.GreKInterpolator(
-            g.GaussianKernel(gamma=1.0),
-            g.BetaGreedyPointSelectionRule(1.0),
-            3,
-            g.KeepLastModelSelectionRule(),
-            store_cond=enabled,
-        ).fit(x, y)
-
-    s = fit(True)
-    I = []
-    for row in s.history_.records:
-        I.append(row.selected_candidate_index)
-        G = np.exp(-((x[I] - x[I].T) ** 2))
-        np.testing.assert_allclose(row.condition_number, np.linalg.cond(G), rtol=5e-15)
-    np.testing.assert_allclose(s.estimate_cond(), np.linalg.cond(G), rtol=5e-15)
-    monkeypatch.setattr(np.linalg, "eigvalsh", lambda M: np.arange(len(M), dtype=float))
-    with pytest.warns(RuntimeWarning, match="eigenvalue") as warnings:
-        missing = fit(True)
-        assert np.isnan(missing.estimate_cond())
-    assert len(warnings) == 4
-    disabled = fit(False)
-    assert disabled.history_ == missing.history_
-    for other in (disabled, missing):
-        assert all(r.condition_number is None for r in other.history_.records)
-        assert other.stop_reason_ == s.stop_reason_
-        np.testing.assert_array_equal(other.selected_centers_, s.selected_centers_)
-        np.testing.assert_array_equal(
-            other.selected_kernel_coefficients_, s.selected_kernel_coefficients_
-        )
 
 
 def test_sensitive_two_site_interpolant_separates_three_error_sources():

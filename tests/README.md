@@ -1,37 +1,57 @@
 # Testing GreKIC
 
-Install with `python -m pip install -e '.[test]'`. Run `python -m pytest`
-in the checkout to include every package test. Add `-m "not slow"` for a
-quick pass, or `-m slow` for the longer derivative and PDE sweeps.
+Install with `python -m pip install -e '.[test]'`. Run `python -m pytest` from
+the checkout for the full suite. Use `-m "not slow"` for a quick pass or
+`-m slow` for the longer derivative and PDE sweeps. Tests that require other
+research repositories or paper archives live outside this package.
 
-## Two ways to locate a test
+## Where a regression belongs
 
-`unit/` checks one module at a time, including contracts for invalid inputs,
-storage and serialization. `unit/public_d42e234.json` lists the import
-surface to preserve during the move to `src/grekic`.
+Choose the file by the claim that could fail. A module test checks the
+interface directly. A behavior test starts with a mathematical result or a
+research workflow and checks the observable outcome.
 
-`behavior/` checks what a researcher can conclude from the computed result.
-The following groups follow the mathematical and numerical dependencies.
-Files can support multiple claims.
+For example, if a row contains both a Laplacian and a cancelling partial,
+check the **surviving operator** in [observation algebra](behavior/test_observation_algebra.py).
+Check **which supplied formula runs** in [dispatch](behavior/test_operator_dispatch.py).
+Use a direct value query or an analytic feature map to check a **fitted
+solution**. Two public paths can agree because they share a wrong formula.
 
-| Layer | Question | Examples in `behavior/` |
+### Module tests
+
+| Component | Files in `unit/` |
+|---|---|
+| Public names, signatures, legacy imports | [public API](unit/test_public_api.py), [baseline inventory](unit/public_d42e234.json) |
+| Sample arrays, collocation groups and explicit cleaning | [samples](unit/test_samples.py), [conditions](unit/test_conditions.py), [validation](unit/test_validation.py) |
+| Kernel configuration, profiles, columns and weights | [kernels](unit/test_kernels.py), [radial kernels](unit/test_radial_kernels.py), [weighted kernel](unit/test_weighted_kernel.py) |
+| Derivative requests, observation binding, registry and assembly | [differentiation](unit/test_differentiation.py), [functionals](unit/test_functionals.py), [registry](unit/test_functional_registry.py), [generalized kernel](unit/test_generalized_kernel.py) |
+| Selection, Newton updates, history and retention | [candidates](unit/test_candidate_selection.py), [path construction](unit/test_path_construction.py), [history](unit/test_history.py), [model selection](unit/test_model_selection.py) |
+| Solver entry points and state | [interpolator](unit/test_interpolator.py), [collocator](unit/test_collocator.py), [lifecycle](unit/test_solver_lifecycle.py) |
+
+The import inventory preserves the original public objects across moves.
+The compatibility check also verifies that the retired `PolynomialKernel` is absent.
+
+### Behavior tests
+
+| Layer | Claim | Files in `behavior/` |
 |---|---|---|
-| A · Research use | Is the approximation correct away from its training sites? Can a user replace a strategy? | `test_solver_projection.py`, `test_interpolation_recovery.py`, `test_mixed_problem.py` |
-| B · Solver | Are history, the kept prefix, diagnostics and prediction consistent? | `test_fitted_interpolator.py`, `test_boundary_conditions.py`, `test_point_collocation_equivalence.py`, `test_stop_all_candidates.py` |
-| C · Greedy algorithm | Which point won? Did the span, projection and error change correctly? | `test_greedy_contract.py` |
-| D · Mathematical components | Do kernel derivatives, weighted observations and both bases agree with independent formulas? | `test_kernel_identities.py`, `test_kernel_contract.py`, `test_product_derivatives.py`, `test_weighted_observations.py`, `test_generalized_contract.py`, `test_point_observations.py`, `test_expansions.py` |
-| E · Numerics | How do coincidence, translations, cancellation and representable extremes affect results? | `test_pairwise_geometry.py`, `test_kernel_contract.py`, `test_solver_projection.py` |
+| A · Research use | Recover a solution, reproduce a boundary value problem or bound off-grid error | [interpolation](behavior/test_interpolation.py), [collocation](behavior/test_collocation.py), [projection](behavior/test_solver_projection.py) |
+| B · Solver | Compare front ends, explain stopping, reconstruct a retained prefix | [point equivalence](behavior/test_point_collocation_equivalence.py), [stopping](behavior/test_solver_stopping.py), [verification](behavior/test_verification.py) |
+| C · Greedy algorithm | Choose a candidate, grow the space and select a prefix | [scores](behavior/test_greedy_scores.py), [path](behavior/test_greedy_path.py) |
+| D · Kernels | Derive the formula and exercise public overrides | [identities](behavior/test_kernel_identities.py), [evaluation paths](behavior/test_kernel_paths.py), [products](behavior/test_product_derivatives.py), [weights](behavior/test_weighted_observations.py) |
+| D · Observations and bases | Distinguish pair values, algebraic reduction, available formulas and expansions | [ordered pairs](behavior/test_observation_pairs.py), [algebra](behavior/test_observation_algebra.py), [dispatch](behavior/test_operator_dispatch.py), [expansions](behavior/test_expansions.py) |
+| E · Numerics | Check geometry, limiting formulas, conditioning and representability | [geometry](behavior/test_pairwise_geometry.py), [kernel limits](behavior/test_kernel_limits.py), [solver numerics](behavior/test_solver_numerics.py) |
 
-## References
+## Independent evidence
 
-`behavior/references.py` uses QR on finite-dimensional representers and
-direct solves on the original Gram system. Test cases supply their own
-problem, assumptions and error scales. Other checks derive marginal,
-directional and mixed derivatives analytically or in higher precision.
-An agreement test between two public entry points can detect inconsistent
-ordering. Use an independent calculation to detect an error shared by both.
+[References](behavior/references.py) provides QR projection, direct Gram
+solves and finite differences without importing GreKIC. [Path checks](behavior/paths.py)
+compare evaluations against supplied values or lower-order differences.
+[Kernel examples](kernels.py) and [solver factories](factories.py) construct
+fresh inputs. Comparisons between named and scalar derivatives check API
+consistency. Use independent mathematics for the derivative itself.
 
-Preserve a regression's original inputs and protected claim when moving it.
-If an expectation changes, document the mathematical or API reason, and
-retain an example that distinguishes the old and new behavior. Keep tests
-requiring other research repositories or paper archives outside this suite.
+Keep each regression's inputs, precision and protected claim. Preserve
+exact assertions when reorganizing the suite. Check floating-point ties
+separately from algebraic ties. For iteration verification compare the two
+predictions directly, since rounding their residuals can hide a difference.

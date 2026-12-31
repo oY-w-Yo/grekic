@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from itertools import tee
 
 import numpy as np
 
@@ -16,10 +15,24 @@ from .differentiation import (
     DerivativeCache,
     DifferentiableFunction,
     MultiIndex,
+    _axis,
     _binomial,
+    _DifferentialOperator,
     _sub_indices,
 )
-from .kernels import Kernel, _indices, _OperatorMethods
+from .functionals import (
+    DirectionalDerivativeFunctional,
+    LaplacianFunctional,
+    PartialDerivativeFunctional,
+    ValueFunctional,
+)
+from .kernels import (
+    Kernel,
+    _apply_partials,
+    _BatchedPartials,
+    _indices,
+    _OperatorMethods,
+)
 
 
 class _ArgumentLift(DifferentiableFunction):
@@ -79,10 +92,6 @@ def _as_weight_vector(values, n_points: int) -> np.ndarray:
     return result
 
 
-def _axis(d, i, order=1):
-    return (0,) * i + (order,) + (0,) * (d - i - 1)
-
-
 class _WeightJet:
     """One weight on one fixed input, reusable during a single request."""
 
@@ -94,7 +103,7 @@ class _WeightJet:
         self.value = self[(0,) * self.d]
 
     def __getitem__(self, orders):
-        value = self.weight._derivative(self.points, orders, self.cache)
+        value = self.weight._component_derivative(self.points, orders, self.cache)
         return _as_weight_vector(value, len(self.points))
 
     def _active_derivative(self, orders, active):
@@ -108,72 +117,73 @@ class _WeightJet:
         return result
 
     def transform(self, operator):
-        """Apply the product rule to L(w f), collecting coefficients of f, ∇f, Δf."""
-        a, b, c = operator
+        """Collect the coefficients of L(w f) before asking for base derivatives."""
+        a, b, q = operator.value, operator.gradient, operator.diagonal_hessian
         w = self.value
-        zeroth = a * w if a is not None else np.zeros_like(w)
+        value = a * w if a is not None else np.zeros_like(w)
         direction = b * w[:, None] if b is not None else None
-        lap = None
-        if c is not None:
-            lap = c * w
-            if direction is None:
-                direction = np.zeros_like(self.points)
-        if b is not None or c is not None:
+        if q is not None and direction is None:
+            direction = np.zeros_like(self.points)
+        if b is not None or q is not None:
             for i in range(self.d):
-                # A sparse directional observation does not require the full gradient.
                 active = (b[:, i] != 0) if b is not None else False
-                if c is not None:
-                    active = active | (c != 0)
+                if q is not None:
+                    active = active | (q[:, i] != 0)
                 if not np.any(active):
                     continue
                 derivative = self._active_derivative(_axis(self.d, i), active)
                 if b is not None:
-                    zeroth += b[:, i] * derivative
-                if c is not None:
+                    value += b[:, i] * derivative
+                if q is not None:
+                    c = q[:, i]
                     direction[:, i] += 2 * c * derivative
-                    zeroth += c * self._active_derivative(_axis(self.d, i, 2), c != 0)
-        return zeroth, direction, lap
+                    value += c * self._active_derivative(_axis(self.d, i, 2), c != 0)
 
-    def product_terms(self, alpha):
-        """Yield base derivative indices and weight factors for Leibniz's rule."""
-        for beta in _sub_indices(alpha):
-            orders = tuple(a - b for a, b in zip(alpha, beta))
-            yield beta, _binomial(alpha, beta) * self[orders]
+        result = _DifferentialOperator(
+            operator.shape, value, direction, None if q is None else q * w[:, None]
+        )
+        for alpha, multiplier in operator.remaining_partials.items():
+            active = multiplier != 0
+            for beta in _sub_indices(alpha):
+                orders = tuple(a - b for a, b in zip(alpha, beta))
+                derivative = self._active_derivative(orders, active)
+                result.add_partial(beta, multiplier * _binomial(alpha, beta) * derivative)
+        return result.reduced()
 
+    def transform_partial(self, alpha):
+        operator = _DifferentialOperator(self.points.shape)
+        operator.add_partial(alpha, np.ones(len(self.points)))
+        return self.transform(operator)
 
-def _expand(operator, d):
-    a, b, c = operator
-    if a is not None:
-        yield (0,) * d, a
-    for i in range(d):
-        if b is not None and np.any(b[:, i]):
-            yield _axis(d, i), b[:, i]
-        if c is not None:
-            yield _axis(d, i, 2), c
-
-
-def _apply_partials(kernel, x, y, left, right, diagonal):
-    """Fallback for base kernels with partial derivatives but no contractions."""
-    args = [
-        ((a, b), u, v) for a, u in _expand(left, x.shape[1]) for b, v in _expand(right, y.shape[1])
-    ]
-    requests = [pair for pair, _, _ in args]
-    if diagonal:
-        result = np.zeros(len(x))
-        for i in range(len(x)):
-            parts = kernel.partial_derivatives(x[i : i + 1], y[i : i + 1], requests)
-            for block, (_, u, v) in zip(parts, args, strict=True):
-                result[i] += u[i] * v[i] * _checked_result(block, (1, 1))[0, 0]
-        return result
-    result = np.zeros((len(x), len(y)))
-    parts = kernel.partial_derivatives(x, y, requests)
-    for block, (_, u, v) in zip(parts, args, strict=True):
-        result += u[:, None] * _checked_result(block, (len(x), len(y))) * v
-    return result
+    def terms(self, functional):
+        """Apply one weight to a single bound primitive, retaining its dispatch type."""
+        kind = type(functional)
+        if kind is PartialDerivativeFunctional and any(functional.multi_index):
+            for index, coefficient in self.transform_partial(functional.multi_index).partials():
+                term = PartialDerivativeFunctional(index) if any(index) else ValueFunctional()
+                yield coefficient, term
+            return
+        if kind in (DirectionalDerivativeFunctional, LaplacianFunctional):
+            op = _DifferentialOperator(self.points.shape)
+            if kind is DirectionalDerivativeFunctional:
+                op.add_gradient(functional.directions)
+            else:
+                op.add_laplacian(np.ones(len(self.points)))
+            transformed = self.transform(op)
+            if transformed.value is not None:
+                yield transformed.value, ValueFunctional()
+            if kind is LaplacianFunctional and transformed.gradient is not None:
+                grad = transformed.gradient / 2
+                yield np.where(np.any(grad, axis=1), 2., 0.), DirectionalDerivativeFunctional(grad)
+        elif kind not in (ValueFunctional, PartialDerivativeFunctional):
+            raise TypeError("Only built-in differential functionals have a weight transform.")
+        if np.any(self.value):
+            # In particular, an explicit P_0 remains a P_0, even for w = 1.
+            yield self.value, functional
 
 
 @dataclass(frozen=True, kw_only=True)
-class MultiplicativelyWeightedKernel(_OperatorMethods, Kernel):
+class MultiplicativelyWeightedKernel(_BatchedPartials, _OperatorMethods, Kernel):
     """Kernel ``k_w(x, y) = w(x) k(x, y) w(y)``.
 
     ``is_spd`` remains false because the weight may vanish somewhere in its
@@ -204,6 +214,12 @@ class MultiplicativelyWeightedKernel(_OperatorMethods, Kernel):
     @property
     def name(self) -> str:
         return "multiplicatively_weighted"
+
+    @property
+    def max_observation_order(self):
+        if type(self) is MultiplicativelyWeightedKernel:
+            return self.base_kernel.max_observation_order
+        return None
 
     @property
     def dimension(self) -> int:
@@ -242,72 +258,87 @@ class MultiplicativelyWeightedKernel(_OperatorMethods, Kernel):
 
     def diagonal(self, X):
         x = self._validated_points(X, name="X")
+        cls = type(self)
+        if (
+            cls.eval is not MultiplicativelyWeightedKernel.eval
+            and cls.diagonal is MultiplicativelyWeightedKernel.diagonal
+        ):
+            return self._diagonal_from_values(x)
         values = _checked_result(self.base_kernel.diagonal(x), (len(x),))
-        return self._weight_values(x) ** 2 * values
+        w = self._weight_values(x)
+        return (w * values) * w
 
-    def _eval_operators(self, X, Y, left, right, *, diagonal=False):
+    def _eval_named(self, X, Y, left, right, *, diagonal=False):
         x, y = self._validated_pair(X, Y)
+        if type(self) is not MultiplicativelyWeightedKernel:
+            return _apply_partials(self, x, y, left, right, diagonal)
+        a = _DifferentialOperator.from_compact(x.shape, *left)
+        b = _DifferentialOperator.from_compact(y.shape, *right)
+        return self._apply_weight(x, y, a, b, diagonal)
+
+    def _eval_operators(self, x, y, a, b, *, diagonal=False):
+        if type(self) is not MultiplicativelyWeightedKernel:
+            return super()._eval_operators(x, y, a, b, diagonal=diagonal)
+        x, y = self._validated_pair(x, y)
+        rows = a.orders() >= 0
+        cols = b.orders() >= 0
+        if diagonal:
+            active = rows & cols
+            if not active.all():
+                out = np.zeros(len(x))
+                if active.any():
+                    points = x[active]
+                    out[active] = self._apply_weight(
+                        points, points, a.restrict(active), b.restrict(active), True
+                    )
+                return out
+        elif not (rows.all() and cols.all()):
+            out = np.zeros((len(x), len(y)))
+            if rows.any() and cols.any():
+                out[np.ix_(rows, cols)] = self._apply_weight(
+                    x[rows], y[cols], a.restrict(rows), b.restrict(cols), False
+                )
+            return out
+        return self._apply_weight(x, y, a, b, diagonal)
+
+    def _apply_weight(self, x, y, a, b, diagonal):
         u, v = self._jets(x, y)
-        left, right = u.transform(left), v.transform(right)
-        evaluate = getattr(self.base_kernel, "_eval_operators", None)
-        if evaluate is not None:
-            try:
-                return evaluate(x, y, left, right, diagonal=diagonal)
-            except NotImplementedError:
-                # A custom kernel can expose only the multi-index interface.
-                if (
-                    type(self.base_kernel).partial_derivative is Kernel.partial_derivative
-                    and type(self.base_kernel).partial_derivatives is Kernel.partial_derivatives
-                ):
-                    raise
-        return _apply_partials(self.base_kernel, x, y, left, right, diagonal)
+        return self.base_kernel._eval_operators(
+            x, y, u.transform(a), v.transform(b), diagonal=diagonal
+        )
 
-    def partial_derivative(self, X, Y, alpha, beta):
-        return next(self.partial_derivatives(X, Y, [(alpha, beta)]))
-
-    def partial_derivatives(self, X, Y, requests):
-        """Differentiate the base kernel and weights independently in x and y."""
+    def _partial_blocks(self, X, Y, requests):
+        """Share weight derivatives while the base chooses its evaluation path."""
         x, y = self._validated_pair(X, Y)
+        cls = type(self)
+        if (
+            cls.eval is not MultiplicativelyWeightedKernel.eval
+            and cls.partial_derivative is _BatchedPartials.partial_derivative
+            and cls.partial_derivatives is _BatchedPartials.partial_derivatives
+        ):
+            for alpha, beta in requests:
+                alpha, beta = _indices(alpha, beta, self.dimension)
+                yield Kernel.partial_derivative(self, x, y, alpha, beta)
+            return
         u, v = self._jets(x, y)
 
-        def product_terms():
+        def transformed():
             for a, b in requests:
                 a, b = _indices(a, b, self.dimension)
-                for i, p in u.product_terms(a):
-                    for j, q in v.product_terms(b):
-                        # Each Cartesian product of subindices ends at (a, b).
-                        yield (i, j), p, q, i == a and j == b
+                yield u.transform_partial(a), v.transform_partial(b)
 
-        # Interleave base evaluation and summation. A single batch shares
-        # radial factors but does not store a matrix for every Leibniz term.
-        stream, terms = tee(product_terms())
-        orders = (term[0] for term in stream)
-        blocks = self.base_kernel.partial_derivatives(x, y, orders)
-        result = None
-        for block, (_, p, q, last) in zip(blocks, terms, strict=True):
-            if result is None:
-                result = np.zeros((len(x), len(y)))
-            result += p[:, None] * _checked_result(block, result.shape) * q
-            if last:
-                yield result
-                result = None
-
-    def _gradient(self, X, Y, *, second):
-        zero = (0,) * self.dimension
-        requests = []
-        for i in range(self.dimension):
-            order = _axis(self.dimension, i)
-            requests.append((zero, order) if second else (order, zero))
-        return np.stack(list(self.partial_derivatives(X, Y, requests)), axis=-1)
+        yield from self.base_kernel._operator_batch(x, y, transformed())
 
     def gradient_wrt_first(self, X, Y):
-        return self._gradient(X, Y, second=False)
+        return self._gradient_from_partials(*self._validated_pair(X, Y), second=False)
 
     def gradient_wrt_second(self, X, Y):
-        return self._gradient(X, Y, second=True)
+        return self._gradient_from_partials(*self._validated_pair(X, Y), second=True)
 
     def is_spd_on(self, points) -> bool:
         points_arr = self._validated_points(points, name="points")
+        if type(self) is not MultiplicativelyWeightedKernel:
+            return super().is_spd_on(points_arr)
         if not self.base_kernel.is_spd_on(points_arr):
             return False
         return bool(np.all(self._weight_values(points_arr) != 0.0))

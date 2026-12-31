@@ -6,6 +6,7 @@ import pickle
 from dataclasses import dataclass
 
 import numpy as np
+import pytest
 
 from grekic import (
     CollocationData,
@@ -21,21 +22,63 @@ from grekic import (
 )
 from grekic.greedy.candidate_selection import BetaGreedyPointSelectionRule
 from grekic.interpolation.interpolator import GreKInterpolator
-from grekic.kernel.kernels import GaussianKernel, Matern52Kernel
-from grekic.kernel.weighted_kernel import MultiplicativelyWeightedKernel
+from grekic.kernel import (
+    AnalyticDifferentiableFunction,
+    GaussianKernel,
+    Matern32Kernel,
+    Matern52Kernel,
+    Matern72Kernel,
+    Matern92Kernel,
+    MultiplicativelyWeightedKernel,
+)
 
-from ..weights import FirstCoordinateWeight, QuadraticWeight
+from ..kernels import FirstCoordinateWeight, QuadraticWeight, first_coordinate_kernel
+from .paths import check_directional_derivatives
 
 
-def _kernel() -> MultiplicativelyWeightedKernel:
-    return MultiplicativelyWeightedKernel(
-        base_kernel=GaussianKernel(gamma=0.7),
-        weight=FirstCoordinateWeight(),
+def test_weighted_constant_base_keeps_weight_derivatives():
+    weight = AnalyticDifferentiableFunction(
+        dimension=1,
+        derivatives={
+            (0,): lambda x: x[:, 0] ** 2,
+            (1,): lambda x: 2 * x[:, 0],
+            (2,): lambda x: np.full(len(x), 2.0),
+        },
     )
+    k = MultiplicativelyWeightedKernel(base_kernel=Matern32Kernel(gamma=0.0), weight=weight)
+    x = np.array([[0.0], [2.0]])
+    np.testing.assert_array_equal(k.bilaplacian(x, x), np.full((2, 2), 4.0))
+    np.testing.assert_array_equal(k.diagonal_bilaplacian(x), [4.0, 4.0])
+
+
+def test_weighted_constant_multiple_and_gram_positivity():
+    weight = AnalyticDifferentiableFunction(
+        dimension=1,
+        derivatives={
+            (0,): lambda x: np.full(len(x), -3.0),
+            (1,): lambda x: np.zeros(len(x)),
+            (2,): lambda x: np.zeros(len(x)),
+        },
+    )
+    x = np.array([[-0.5], [0.0], [0.5], [1.0]])
+    for family in (GaussianKernel, Matern52Kernel, Matern72Kernel, Matern92Kernel):
+        base = family(gamma=1.0)
+        wrapped = MultiplicativelyWeightedKernel(base_kernel=base, weight=weight)
+        gram = wrapped.eval(x, x)
+        np.testing.assert_allclose(gram, 9 * base.eval(x, x), rtol=4e-15)
+        np.testing.assert_allclose(
+            wrapped.bilaplacian(x, x),
+            9 * base.bilaplacian(x, x),
+            rtol=5e-15,
+            atol=2e-14,
+        )
+        assert np.linalg.eigvalsh(gram)[0] > 0
+        assert wrapped.is_spd_on(x)
+        assert not wrapped.is_spd_on(x[[0, 1, 0]])
 
 
 def test_value_and_diagonal_are_multiplicatively_weighted():
-    kernel = _kernel()
+    kernel = first_coordinate_kernel()
     X = np.array([[0.2, -0.5], [0.7, 0.4]])
     Y = np.array([[0.3, 0.1], [0.8, -0.2], [1.1, 0.6]])
     base = kernel.base_kernel
@@ -51,7 +94,7 @@ def test_value_and_diagonal_are_multiplicatively_weighted():
 
 
 def test_spd_guarantee_depends_on_the_point_set_without_changing_global_flag():
-    kernel = _kernel()
+    kernel = first_coordinate_kernel()
     interior = np.array([[0.2, -0.5], [0.7, 0.4], [1.1, 0.6]])
     with_zero_weight = np.array([[0.0, -0.5], [0.7, 0.4]])
 
@@ -65,7 +108,7 @@ def test_spd_guarantee_depends_on_the_point_set_without_changing_global_flag():
 
 
 def test_interpolator_uses_point_set_spd_guarantee_for_condition_numbers():
-    kernel = _kernel()
+    kernel = first_coordinate_kernel()
     points = np.array([[0.2, -0.5], [0.7, 0.4], [1.1, 0.6]])
     targets = np.array([1.0, -0.3, 0.8])
     interpolator = GreKInterpolator(
@@ -91,91 +134,7 @@ def test_weighted_directional_derivatives_and_bilaplacian():
         Y = np.array([[0.3, 0.1], [0.8, 0.5]])
         A = np.array([[1.0, 0.0], [0.6, -0.8], [0.0, 2.0]])
         B = np.array([[0.0, 1.0], [-1.0, 1.0]])
-
-        # Finite-difference checks for directional derivatives & bilaplacian
-        h = 1e-5
-        dfirst_fd = np.empty((len(X), len(Y)))
-        for i in range(len(X)):
-            dfirst_fd[i] = (
-                kernel.eval(X[i : i + 1] + h * A[i : i + 1], Y)[0]
-                - kernel.eval(X[i : i + 1] - h * A[i : i + 1], Y)[0]
-            ) / (2.0 * h)
-        np.testing.assert_allclose(
-            kernel.directional_derivative_wrt_first(X, Y, A),
-            dfirst_fd,
-            rtol=1e-7,
-            atol=1e-8,
-        )
-
-        dsecond_fd = np.empty((len(X), len(Y)))
-        for j in range(len(Y)):
-            dsecond_fd[:, j] = (
-                kernel.eval(X, Y[j : j + 1] + h * B[j : j + 1])[:, 0]
-                - kernel.eval(X, Y[j : j + 1] - h * B[j : j + 1])[:, 0]
-            ) / (2.0 * h)
-        np.testing.assert_allclose(
-            kernel.directional_derivative_wrt_second(X, Y, B),
-            dsecond_fd,
-            rtol=1e-7,
-            atol=1e-8,
-        )
-
-        d2_fd = np.empty((len(X), len(Y)))
-        for i in range(len(X)):
-            d2_fd[i] = (
-                kernel.directional_derivative_wrt_second(X[i : i + 1] + h * A[i : i + 1], Y, B)[0]
-                - kernel.directional_derivative_wrt_second(X[i : i + 1] - h * A[i : i + 1], Y, B)[0]
-            ) / (2.0 * h)
-        np.testing.assert_allclose(
-            kernel.directional_second_derivative(X, Y, A, B),
-            d2_fd,
-            rtol=1e-6,
-            atol=1e-7,
-        )
-
-        lap_d_fd = np.empty((len(X), len(Y)))
-        for j in range(len(Y)):
-            lap_d_fd[:, j] = (
-                kernel.laplacian_wrt_first(X, Y[j : j + 1] + h * B[j : j + 1])[:, 0]
-                - kernel.laplacian_wrt_first(X, Y[j : j + 1] - h * B[j : j + 1])[:, 0]
-            ) / (2.0 * h)
-        np.testing.assert_allclose(
-            kernel.laplacian_directional_derivative(X, Y, B),
-            lap_d_fd,
-            rtol=1e-6,
-            atol=1e-7,
-        )
-
-        d_lap_fd = np.empty((len(X), len(Y)))
-        for i in range(len(X)):
-            d_lap_fd[i] = (
-                kernel.laplacian_wrt_second(X[i : i + 1] + h * A[i : i + 1], Y)[0]
-                - kernel.laplacian_wrt_second(X[i : i + 1] - h * A[i : i + 1], Y)[0]
-            ) / (2.0 * h)
-        np.testing.assert_allclose(
-            kernel.directional_derivative_laplacian(X, Y, A),
-            d_lap_fd,
-            rtol=1e-6,
-            atol=1e-7,
-        )
-
-        # Bilaplacian vs 2nd-order central FD of laplacian_wrt_second
-        bilap_fd = np.zeros((len(X), len(Y)))
-        h_lap = 1e-4
-        for coord in range(2):
-            step = np.zeros_like(X)
-            step[:, coord] = h_lap
-            bilap_fd += (
-                kernel.laplacian_wrt_second(X + step, Y)
-                - 2.0 * kernel.laplacian_wrt_second(X, Y)
-                + kernel.laplacian_wrt_second(X - step, Y)
-            ) / (h_lap * h_lap)
-        np.testing.assert_allclose(
-            kernel.bilaplacian(X, Y),
-            bilap_fd,
-            rtol=2e-4,
-            atol=1e-4,
-        )
+        check_directional_derivatives(kernel, X, Y, A, B)
 
 
 def test_weighted_self_pairs():
@@ -242,6 +201,19 @@ class ScaledWeightedKernel(MultiplicativelyWeightedKernel):
 
     def diagonal(self, X):
         return self.amplitude * super().diagonal(X)
+
+
+def test_weighted_subclass_cannot_inherit_derivatives_of_a_different_kernel():
+    class Changed(MultiplicativelyWeightedKernel):
+        def eval(self, X, Y):
+            return super().eval(X, Y) + 1
+
+    k = Changed(base_kernel=GaussianKernel(), weight=FirstCoordinateWeight())
+    x = np.array([[0.0, 0.0], [1.0, 0.0]])
+    np.testing.assert_allclose(k.diagonal(x), [1, 2])
+    np.testing.assert_allclose(k.partial_derivative(x, x, (0, 0), (0, 0)), k.eval(x, x))
+    with pytest.raises(NotImplementedError):
+        k.partial_derivative(x, x, (1, 0), (0, 0))
 
 
 def test_weighted_subclass_state_survives_solver_roundtrip():

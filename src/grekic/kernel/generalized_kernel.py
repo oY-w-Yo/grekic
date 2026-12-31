@@ -20,30 +20,24 @@ from .functional_registry import (
     create_default_functional_pair_registry,
 )
 from .functionals import (
+    _BASIC,
     DirectionalDerivativeFunctional,
     LaplacianFunctional,
-    LinearCombinationFunctional,
     LinearFunctional,
     ObservationGroup,
     Observations,
     PartialDerivativeFunctional,
     ValueFunctional,
     _bind_on_points,
+    _collect_terms,
+    _decompose,
+    _terms,
 )
-from .kernels import (
-    GaussianKernel,
-    Kernel,
-    Matern32Kernel,
-    Matern52Kernel,
-    Matern72Kernel,
-    Matern92Kernel,
-    PolynomialKernel,
-    RBFKernel,
-)
+from .kernels import Kernel, _product_rows
+from .radial_kernels import _BUILTIN_RADIAL
 from .weighted_kernel import MultiplicativelyWeightedKernel
 
-_DEFAULT = create_default_functional_pair_registry()
-_MATERN = (Matern32Kernel, Matern52Kernel, Matern72Kernel, Matern92Kernel)
+_EXPANDABLE = (DirectionalDerivativeFunctional, LaplacianFunctional)
 _ORDER = {
     ValueFunctional: 0,
     DirectionalDerivativeFunctional: 1,
@@ -51,8 +45,12 @@ _ORDER = {
 }
 
 
-def _base(kernel):
+def _base(kernel, dimension=None):
     while type(kernel) is MultiplicativelyWeightedKernel:
+        if dimension is not None and dimension != kernel.dimension:
+            raise ValueError(
+                f"Point dimension {dimension} must match weight dimension {kernel.dimension}."
+            )
         kernel = kernel.base_kernel
     return kernel
 
@@ -63,55 +61,75 @@ def _order(f):
     return _ORDER.get(type(f))
 
 
-def _terms(f, scale=1.0):
-    """Expand only the supplied combinations, keeping pointwise multipliers."""
-    if isinstance(f, LinearCombinationFunctional):
-        for term in f.terms:
-            weight = scale * term.coefficient
-            if np.any(weight):
-                yield from _terms(term.functional, weight)
+def _label(f):
+    return f"{f.name}{f.multi_index}" if type(f) is PartialDerivativeFunctional else f.name
+
+
+def _check_total_order(base, left, right, diagonal):
+    """Check only active local derivatives. Opaque functionals have no inferred order."""
+    limit = base._max_total_order
+    if limit is None:
+        return
+    a = left.orders()
+    b = a if left is right else right.orders()
+    if diagonal:
+        active = (a >= 0) & (b >= 0)
+        total = (a[active] + b[active]).max(initial=-1)
     else:
-        yield scale, f
+        i, j = a.max(initial=-1), b.max(initial=-1)
+        if i < 0 or j < 0:
+            return
+        total = i + j
+    if total > limit:
+        raise ValueError(
+            f"{type(base).__name__} supports total order up to {limit} "
+            f"for independent pairs, got total order {total}."
+        )
 
 
-def _operator(terms, points):
-    """Collect a I + b·grad + c Δ, leaving absent terms unspecified."""
-    coeffs = [None, None, None]
-    for weight, f in terms:
-        order = _ORDER[type(f)]
-        if order == 1:
-            block = np.asarray(weight).reshape(-1, 1) * f.directions
-        else:
-            block = np.broadcast_to(weight, (len(points),))
-        old = coeffs[order]
-        coeffs[order] = block if old is None else old + block
-    return tuple(coeffs)
+def _original(f, points):
+    return tuple((np.broadcast_to(c, (len(points),)), term) for c, term in _terms(f))
+
+
+def _standard(f, points):
+    if type(f) not in _EXPANDABLE:
+        return ((np.ones(len(points)), f),)
+    op, _ = _decompose(f, points.shape)
+    return tuple((weight, PartialDerivativeFunctional(index)) for index, weight in op.partials())
+
+
+def _can_peel(kernel, a, b):
+    return (
+        type(kernel) is MultiplicativelyWeightedKernel and type(a) in _BASIC and type(b) in _BASIC
+    )
+
+
+def _missing(kernel, a, b, cause):
+    return NotImplementedError(
+        f"{type(kernel).__name__} cannot evaluate {_label(a)} × {_label(b)} "
+        f"of orders {_order(a)}, {_order(b)}: {cause}"
+    )
+
+
+def _active_term(f, points):
+    if type(f) is DirectionalDerivativeFunctional:
+        return ((np.any(f.directions, axis=1), f),)
+    return ((np.ones(len(points)), f),)
+
+
+def _support_groups(f, points):
+    """Split only when the necessary standard partials differ between sites."""
+    if type(f) is DirectionalDerivativeFunctional:
+        active = f.directions != 0
+        if not np.all(active == active[:1]):
+            _, groups = np.unique(active, axis=0, return_inverse=True)
+            groups = groups.reshape(-1)
+            return tuple((groups == i, f) for i in range(groups.max() + 1))
+    return ((np.ones(len(points)), f),)
 
 
 def _checked(value, shape):
     return _checked_result(value, shape, "Functional-pair evaluator")
-
-
-def _uses_implicit_differences(kernel, left, right):
-    """Detect the old radial Laplacian fallback without running a trial evaluation."""
-    base = _base(kernel)
-    if not isinstance(base, RBFKernel) or {type(left), type(right)} != {
-        LaplacianFunctional,
-        ValueFunctional,
-    }:
-        return False
-    cls = type(base)
-    if cls.laplacian_wrt_first is not RBFKernel.laplacian_wrt_first:
-        return False
-    if (
-        type(right) is LaplacianFunctional
-        and cls.laplacian_wrt_second is not RBFKernel.laplacian_wrt_second
-    ):
-        return False
-    return (
-        cls.evaluate_distances_gradient is RBFKernel.evaluate_distances_gradient
-        or cls.evaluate_distances_laplacian is RBFKernel.evaluate_distances_laplacian
-    )
 
 
 def _group(value, name):
@@ -150,6 +168,7 @@ class GeneralizedKernelEvaluator:
 
     Matrix rows and columns follow observation order even when groups interleave.
     An explicitly supplied registry determines the available directed pairs.
+    Only native formulas on built-in kernels may combine equivalent derivatives.
     """
 
     kernel: Kernel
@@ -164,39 +183,43 @@ class GeneralizedKernelEvaluator:
             raise TypeError("pair_registry must be a FunctionalPairRegistry.")
 
     def validate_observations(self, data, *, require_gram=True) -> None:
-        """Check representer existence and, when needed, symmetric assembly."""
-        base = _base(self.kernel)
+        """Check the single-side order bound when a symmetric Gram is required."""
         observations = Observations.from_data(data)
-        maximum = base._smoothness if type(base) in _MATERN and base.gamma != 0 else None
-        for group in observations.groups:
-            for _, f in _terms(group.functional):
-                order = _order(f)
-                if maximum is not None and order is not None and order > maximum:
-                    raise ValueError(
-                        f"{type(base).__name__}(gamma={base.gamma}) supports point derivatives "
-                        f"up to order {maximum} for symmetric collocation. "
-                        f"{type(f).__name__} requires order {order}."
-                    )
+        base = _base(self.kernel, observations.dim)
         if not require_gram:
+            # A supplied sum need not admit symmetric training. Check its actual queries.
             return
-        # Known missing built-in implementations. Custom formulas are resolved
-        # only for pairs actually requested by assembly.
+        limit = self.kernel.max_observation_order
+        if limit is None or limit == np.inf:
+            return
+
+        required = []
         for group in observations.groups:
-            for _, f in _terms(group.functional):
-                order = _order(f)
-                if (
-                    not order
-                    or not _DEFAULT.supports(f, f)
-                    or not self.pair_registry.supports(f, f)
-                ):
-                    continue
-                if self.pair_registry.resolve(f, f) is not _DEFAULT.resolve(f, f):
-                    continue
-                if type(base) is PolynomialKernel or (maximum is not None and order > 2):
-                    raise NotImplementedError(
-                        f"{type(base).__name__} admits {type(f).__name__} of order {order}, "
-                        "but its symmetric derivative evaluation is not implemented."
-                    )
+            op, _ = _decompose(group.functional, group.collocation_points.shape)
+            order = int(op.orders().max(initial=-1))
+            if order > limit:
+                name = next(
+                    type(f).__name__ for _, f in _terms(group.functional) if _order(f) == order
+                )
+                raise ValueError(
+                    f"{type(base).__name__} supports point derivatives up to order {limit} "
+                    f"for symmetric collocation. {name} requires order {order}."
+                )
+            # The base supplies the mathematical bound. For a weighted kernel
+            # only the actual Leibniz terms determine which formulas are needed.
+            if order > self.kernel._gram_partial_limit:
+                required.append(PartialDerivativeFunctional(max(op.remaining_partials, key=sum)))
+
+        # An explicit pair may implement higher legal orders than the default.
+        for f in required:
+            if (
+                self.pair_registry.supports(f, f)
+                and self.pair_registry.resolve(f, f) is _evaluate_partial_pair
+            ):
+                raise NotImplementedError(
+                    f"{type(base).__name__} admits {type(f).__name__} of order {_order(f)}, "
+                    "but its symmetric derivative evaluation is not implemented."
+                )
 
     @staticmethod
     def _bind(f, X, name):
@@ -241,39 +264,40 @@ class GeneralizedKernelEvaluator:
         """Return the aligned self-pairing, including cross terms in combinations."""
         return self.cross_diagonal(functional, functional, collocation_points)
 
-    def cross_diagonal(self, row_functional, column_functional, collocation_points):
-        """Return λᵢˣ μᵢʸ K(xᵢ, xᵢ) without assembling an n-by-n block."""
+    def cross_diagonal(
+        self, row_functional, column_functional, collocation_points, *, column_points=None
+    ):
+        """Return λᵢˣ μᵢʸ K(xᵢ, yᵢ), using yᵢ = xᵢ when column points are omitted."""
         points = _as_valid_finite_point_matrix(collocation_points, name="collocation_points")
+        other = points
+        if column_points is not None:
+            other = _as_valid_finite_point_matrix(column_points, name="column_points")
+            if other.shape != points.shape:
+                raise ValueError("Both point sets must have the same length and dimension.")
         a = self._bind(row_functional, points, "row_functional")
         b = (
             a
-            if row_functional is column_functional
-            else self._bind(column_functional, points, "column_functional")
+            if row_functional is column_functional and points is other
+            else self._bind(column_functional, other, "column_functional")
         )
-        return self._evaluate_validated(a, points, b, points, diagonal=True)
+        if points is other or np.array_equal(points, other):
+            return self._evaluate_validated(a, points, b, points, diagonal=True)
 
-    def _can_fuse(self, left, right, diagonal):
-        if type(self.pair_registry) is not FunctionalPairRegistry:
-            return False
-        if type(_base(self.kernel)) not in (*_MATERN, GaussianKernel):
-            return False
-        if type(self.kernel) is MultiplicativelyWeightedKernel and any(
-            not np.all(c) for c, _ in (*left, *right)
-        ):
-            # Restrict before asking a weight for derivatives. A derivative
-            # may be defined only at sites where its coefficient is nonzero.
-            return False
-        for _, a in left:
-            for _, b in right:
-                if type(a) not in _ORDER or type(b) not in _ORDER:
-                    return False
-                # A missing cross pair may be absent from every aligned row.
-                # Let the masked path resolve only pairs with nonzero support.
-                pair, diag = self.pair_registry._lookup(a, b)
-                default, default_diag = _DEFAULT._lookup(a, b)
-                if pair is None or pair is not default or (diagonal and diag is not default_diag):
-                    return False
-        return True
+        # An off-site neighbour cannot disable the same-site diagonal formula.
+        same = np.all(points == other, axis=1)
+        out = np.empty(len(points))
+        if same.any():
+            idx = np.flatnonzero(same)
+            sites = points[idx]
+            out[idx] = self._evaluate_validated(
+                a.restrict(idx), sites, b.restrict(idx), sites, diagonal=True
+            )
+        for i in np.flatnonzero(~same):
+            ix = np.array([i])
+            out[i] = self._evaluate_validated(
+                a.restrict(ix), points[ix], b.restrict(ix), other[ix]
+            )[0, 0]
+        return out
 
     def _evaluate_validated(
         self,
@@ -284,114 +308,180 @@ class GeneralizedKernelEvaluator:
         *,
         diagonal=False,
     ):
-        X, Y = row_points, column_points
-        shape = (len(X),) if diagonal else (len(X), len(Y))
-        if not len(X) or not len(Y):
+        x, y = row_points, column_points
+        base = _base(self.kernel, x.shape[1])
+        shape = (len(x),) if diagonal else (len(x), len(y))
+        if not len(x) or not len(y):
             return np.empty(shape)
-        if not isinstance(row_functional, LinearCombinationFunctional) and not isinstance(
-            column_functional, LinearCombinationFunctional
+        # A single point value or Laplacian already is in reduced form.
+        simple = (ValueFunctional, LaplacianFunctional)
+        if (
+            type(row_functional) in simple
+            and type(column_functional) in simple
+            and (
+                base._max_total_order is None
+                or _order(row_functional) + _order(column_functional) <= base._max_total_order
+            )
         ):
-            return self._primitive(row_functional, X, column_functional, Y, diagonal)
-        left = tuple(_terms(row_functional))
-        right = tuple(_terms(column_functional))
-        if not left or not right:
-            return np.zeros(shape)
-        fused = getattr(self.kernel, "_eval_operators", None)
-        if fused is not None and self._can_fuse(left, right, diagonal):
-            try:
-                result = fused(X, Y, _operator(left, X), _operator(right, Y), diagonal=diagonal)
-            except DerivativeUnavailableError:
-                raise
-            except NotImplementedError:
-                pass
-            else:
-                return _checked(result, shape)
-        result = np.zeros(shape)
+            return self._formula(self.kernel, row_functional, x, column_functional, y, diagonal)
+
+        rows = _original(row_functional, x)
+        same = row_functional is column_functional and x is y
+        cols = rows if same else _original(column_functional, y)
+        # The factory installs every built-in key and keys cannot be replaced.
+        # Neither copying a callable nor adding an unrelated key changes provenance.
+        native = (
+            type(base) in _BUILTIN_RADIAL
+            and type(self.pair_registry) is FunctionalPairRegistry
+            and self.pair_registry._native_defaults
+        )
+        if native or base._max_total_order is not None:
+            a, ext_a = _collect_terms(rows, x.shape)
+            b, ext_b = (a, ext_a) if same else _collect_terms(cols, y.shape)
+            _check_total_order(base, a, b, diagonal)
+        if not native:
+            return _checked(self._sum(self.kernel, rows, x, cols, y, diagonal), shape)
+
+        # Only the built-in × built-in quadrant may be reduced. An opaque
+        # neighbour must still see every original term on the opposite side.
+        result = (
+            self.kernel._eval_operators(x, y, a, b, diagonal=diagonal)
+            if a and b
+            else np.zeros(shape)
+        )
+        if ext_a:
+            result = result + self._sum(self.kernel, ext_a, x, cols, y, diagonal)
+        if ext_b:
+            basic = tuple((c, f) for c, f in rows if type(f) in _BASIC)
+            result = result + self._sum(self.kernel, basic, x, ext_b, y, diagonal)
+        return _checked(result, shape)
+
+    def _sum(self, kernel, left, x, right, y, diagonal, *, evaluate=None):
+        """Mask each ordered pair. Aligned requests need only the intersection."""
+        if evaluate is None:
+            evaluate = self._formula
+        out = np.zeros(len(x) if diagonal else (len(x), len(y)))
         for c, a in left:
             for d, b in right:
                 if np.all(c) and np.all(d):
-                    block = self._primitive(a, X, b, Y, diagonal)
-                    row_factor = c if diagonal else np.asarray(c).reshape(-1, 1)
-                    result += row_factor * block * d
+                    block = evaluate(kernel, a, x, b, y, diagonal)
+                    out += (c if diagonal else c[:, None]) * block * d
                     continue
-                # A variable coefficient can deactivate a direction on a
-                # subset of rows. Restrict its parameters with the same mask,
-                # just as one-row blocks do. No derivative of a zero term
-                # should be requested merely because it shares a block.
-                rc = np.broadcast_to(c, (len(X),))
-                cc = np.broadcast_to(d, (len(Y),))
                 if diagonal:
-                    i = j = np.flatnonzero((rc != 0) & (cc != 0))
+                    i = j = np.flatnonzero((c != 0) & (d != 0))
                 else:
-                    i, j = np.flatnonzero(rc), np.flatnonzero(cc)
+                    i, j = np.flatnonzero(c), np.flatnonzero(d)
                 if i.size and j.size:
-                    block = self._primitive(a.restrict(i), X[i], b.restrict(j), Y[j], diagonal)
+                    block = evaluate(kernel, a.restrict(i), x[i], b.restrict(j), y[j], diagonal)
                     if diagonal:
-                        result[i] += rc[i] * block * cc[j]
+                        out[i] += c[i] * block * d[j]
                     else:
-                        result[np.ix_(i, j)] += rc[i, None] * block * cc[j]
-        return _checked(result, shape)
+                        out[np.ix_(i, j)] += c[i, None] * block * d[j]
+        return out
 
-    def _primitive(self, a, X, b, Y, diagonal):
+    def _formula(self, kernel, a, x, b, y, diagonal):
+        """Resolve one ordered pair. A partial expansion never recurses."""
+        weighted = _can_peel(kernel, a, b)
+        # Factory adapters on a weighted custom kernel are the product rule
+        # itself. No separate outer formulas exist. Skip empty directions
+        # before requesting either side's derivatives, also on the diagonal.
+        if (
+            weighted
+            and type(self.pair_registry) is FunctionalPairRegistry
+            and self.pair_registry._native_defaults
+            and type(_base(kernel)) not in _BUILTIN_RADIAL
+        ):
+            if (
+                type(a) is DirectionalDerivativeFunctional
+                or type(b) is DirectionalDerivativeFunctional
+            ):
+                return self._sum(
+                    kernel,
+                    _active_term(a, x),
+                    x,
+                    _active_term(b, y),
+                    y,
+                    diagonal,
+                    evaluate=self._peel,
+                )
+            return self._peel(kernel, a, x, b, y, diagonal)
+
+        try:
+            return self._primitive(kernel, a, x, b, y, diagonal)
+        except DerivativeUnavailableError:
+            raise
+        except NotImplementedError as missing:
+            if type(a) not in _EXPANDABLE and type(b) not in _EXPANDABLE:
+                if not weighted:
+                    raise _missing(kernel, a, b, missing) from missing
+                return self._peel(kernel, a, x, b, y, diagonal)
+
+        if weighted:
+            rows, cols = _support_groups(a, x), _support_groups(b, y)
+            if len(rows) > 1 or len(cols) > 1:
+                return self._sum(kernel, rows, x, cols, y, diagonal, evaluate=self._expand_or_peel)
+        return self._expand_or_peel(kernel, a, x, b, y, diagonal)
+
+    def _expand_or_peel(self, kernel, a, x, b, y, diagonal):
+        try:
+            return self._sum(
+                kernel,
+                _standard(a, x),
+                x,
+                _standard(b, y),
+                y,
+                diagonal,
+                evaluate=self._direct_term,
+            )
+        except DerivativeUnavailableError:
+            raise
+        except NotImplementedError as missing:
+            if not _can_peel(kernel, a, b):
+                raise _missing(kernel, a, b, missing) from missing
+        return self._peel(kernel, a, x, b, y, diagonal)
+
+    def _peel(self, kernel, a, x, b, y, diagonal):
+        u, v = kernel._jets(x, y)
+        return self._sum(kernel.base_kernel, tuple(u.terms(a)), x, tuple(v.terms(b)), y, diagonal)
+
+    def _direct_term(self, kernel, a, x, b, y, diagonal):
+        """Identify the missing multi-index, even for an empty callback exception."""
+        try:
+            return self._primitive(kernel, a, x, b, y, diagonal)
+        except DerivativeUnavailableError:
+            raise
+        except NotImplementedError as exc:
+            raise NotImplementedError(f"missing {_label(a)} × {_label(b)}: {exc}") from exc
+
+    def _primitive(self, kernel, a, X, b, Y, diagonal):
         registry = self.pair_registry
         if type(registry) is FunctionalPairRegistry:
             pair, diag = registry._lookup(a, b)
             if pair is None:
-                pair = registry._resolve(a, b)  # raise the canonical missing-pair error
+                pair = registry._resolve(a, b)
         else:
             pair = registry.resolve(a, b)
             diag = registry.resolve_diagonal(a, b) if diagonal else None
-        builtin = pair is _DEFAULT._lookup(a, b)[0]
         if diagonal:
             if diag is not None:
                 try:
-                    return _checked(diag(self.kernel, a, b, X), (len(X),))
+                    return _checked(diag(kernel, a, b, X), (len(X),))
                 except DerivativeUnavailableError:
                     raise
                 except NotImplementedError:
                     pass
-            if pair is _evaluate_partial_pair and type(self.kernel) in (
-                *_MATERN,
-                GaussianKernel,
-            ):
-                # Translation invariance makes each aligned partial constant.
-                result = _evaluate_partial_pair(self.kernel, a, X, b, X, stationary_diagonal=True)
+            if pair is _evaluate_partial_pair and kernel._stationary_diagonal:
+                result = _evaluate_partial_pair(kernel, a, X, b, X, stationary_diagonal=True)
                 return _checked(result, (len(X),))
-            # A custom kernel need not be stationary. Restrict its row parameters
-            # before applying the rectangular formula at each aligned point.
             out = np.empty(len(X))
             for i in range(len(X)):
                 ix = np.array([i])
                 point = X[i : i + 1]
-                out[i] = self._primitive(a.restrict(ix), point, b.restrict(ix), point, False)[0, 0]
+                out[i] = self._primitive(
+                    kernel, a.restrict(ix), point, b.restrict(ix), point, False
+                )[0, 0]
             return out
-        if not builtin:
-            return _checked(pair(self.kernel, a, X, b, Y), (len(X), len(Y)))
-        if pair is not _evaluate_partial_pair:
-            try:
-                if _uses_implicit_differences(self.kernel, a, b):
-                    # Some external radial kernels have analytic factors but no
-                    # explicit one-sided Laplacian. Never use default differences.
-                    result = self.kernel._eval_operators(
-                        X, Y, _operator(((1.0, a),), X), _operator(((1.0, b),), Y)
-                    )
-                else:
-                    result = pair(self.kernel, a, X, b, Y)
-            except DerivativeUnavailableError:
-                raise
-            except NotImplementedError:
-                pass
-            else:
-                return _checked(result, (len(X), len(Y)))
-        try:
-            result = _evaluate_partial_pair(self.kernel, a, X, b, Y)
-        except DerivativeUnavailableError:
-            raise
-        except NotImplementedError as exc:
-            raise NotImplementedError(
-                f"{type(self.kernel).__name__} cannot evaluate {a.name} × {b.name} "
-                f"of orders {_order(a)}, {_order(b)}: {exc}"
-            ) from exc
+        result = pair(kernel, a, X, b, Y)
         return _checked(result, (len(X), len(Y)))
 
     def _block(self, row, col):
@@ -460,8 +550,7 @@ class GeneralizedKernelEvaluator:
         else:
             column_chunk_size = validate_positive_int(column_chunk_size, name="column_chunk_size")
         if row_chunk_size is None:
-            # At most 64 MiB per output block, matching the original solver.
-            row_chunk_size = max(1, 64 * 1024**2 // (8 * column_chunk_size))
+            row_chunk_size = _product_rows(column_chunk_size)
         else:
             row_chunk_size = validate_positive_int(row_chunk_size, name="row_chunk_size")
         out = np.zeros(rows.n_conditions)

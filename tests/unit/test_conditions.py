@@ -1,23 +1,84 @@
+"""Conditions, row identity, duplicate groups and cleaning."""
+
 import json
 from dataclasses import FrozenInstanceError, dataclass
 
 import numpy as np
 import pytest
 
+import grekic as g
 from grekic.collocation import (
     CollocationCondition,
     CollocationData,
     DirectionalDerivativeFunctional,
     FunctionalConditions,
-    FunctionalTerm,
-    LaplacianFunctional,
-    LinearCombinationFunctional,
     LinearFunctional,
     ValueFunctional,
-    neumann_functional,
     robin_functional,
     second_order_elliptic_functional,
 )
+from grekic.kernel import PartialDerivativeFunctional
+
+
+def test_cross_group_cleaning_keeps_parameters_and_source_indices():
+    calls = []
+
+    def weight(x):
+        calls.append(len(x))
+        return np.ones(len(x))
+
+    v = g.ValueFunctional()
+    d = g.CollocationData(
+        (
+            g.FunctionalConditions("a", [[1.0], [2.0]], [1.0, 2.0], v),
+            g.FunctionalConditions("b", [[1.0]], [1.0], v),
+            g.FunctionalConditions(
+                "c",
+                [[1.0], [1.0], [1.0]],
+                [3.0, 3.0, 4.0],
+                g.robin_functional([[1.0], [1.0], [-1.0]], alpha=weight, beta=1.0),
+            ),
+            g.FunctionalConditions("d", [[1.0], [3.0]], [1.0, 5.0], v),
+        )
+    )
+    assert [entry.indices for entry in d.duplicate_groups()] == [(0, 2, 6), (3, 4)]
+    cleaned, keep, inverse = d.deduplicate()
+    np.testing.assert_array_equal(keep, [0, 1, 3, 5, 7])
+    np.testing.assert_array_equal(cleaned.targets[inverse], d.targets)
+    assert [group.name for group in cleaned.conditions] == ["a", "c", "d"]
+    assert calls == [3]
+    assert not cleaned.duplicate_groups()
+    ev = g.GeneralizedKernelEvaluator(g.GaussianKernel())
+    gram = ev.assemble_matrix(d, d)
+    np.testing.assert_allclose(ev.assemble_matrix(cleaned, cleaned), gram[np.ix_(keep, keep)])
+    assert calls == [3]
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_optional_zero_terms_do_not_make_cleaning_order_dependent(conflict):
+    from itertools import permutations
+
+    single = g.LinearCombinationFunctional((g.FunctionalTerm(1.0, g.ValueFunctional()),))
+    operators = [
+        single,
+        g.robin_functional([[1.0]], beta=0.0),
+        g.robin_functional([[1.0]], beta=[0.0]),
+        g.robin_functional([[2.0]], beta=[0.0]),
+    ]
+    rows = [
+        g.FunctionalConditions(str(i), [[1.0]], [3.0 if i == 2 and conflict else 2.0], f)
+        for i, f in enumerate(operators)
+    ]
+    for ordering in permutations(rows):
+        data = g.CollocationData(ordering)
+        if conflict:
+            with pytest.raises(ValueError, match="onflict"):
+                data.deduplicate()
+        else:
+            cleaned, keep, inverse = data.deduplicate()
+            assert cleaned.n_conditions == 1
+            np.testing.assert_array_equal(keep, [0])
+            np.testing.assert_array_equal(inverse, [0, 0, 0, 0])
 
 
 class EllipticFunctional(LinearFunctional):
@@ -189,164 +250,88 @@ def test_collocation_data_summary_is_json_safe():
     json.dumps(summary, allow_nan=False)
 
 
-@pytest.mark.parametrize(
-    "cls,name", [(ValueFunctional, "value"), (LaplacianFunctional, "laplacian")]
-)
-def test_immutable_linear_functional(cls, name):
-    functional = cls()
-    assert isinstance(functional, LinearFunctional)
-    assert functional.name == name
-    assert functional.to_dict() == {"type": name}
-    json.dumps(functional.to_dict(), allow_nan=False)
-    with pytest.raises(FrozenInstanceError):
-        functional.extra = 1
+class _Opaque(LinearFunctional):
+    name = "opaque"
+
+    def __init__(self, value):
+        self.value = value
+
+    def restrict(self, indices):
+        return type(self)(self.value)
+
+    def validate_collocation_points(self, collocation_points):
+        pass
+
+    def to_dict(self):
+        return {"type": self.name}
 
 
-@pytest.mark.parametrize(
-    "points",
-    [
-        np.array([[0.0], [1.0]]),
-        np.array([[0.0, 1.0], [1.0, 0.0]]),
-        np.empty((0, 3)),
-    ],
-)
-def test_value_functional_accepts_point_matrices(points):
-    ValueFunctional().validate_collocation_points(points)
+@dataclass
+class _Comparable(_Opaque):
+    value: int
 
 
-@pytest.mark.parametrize("points", [np.array([0.0, 1.0]), np.zeros((1, 2, 3))])
-def test_value_functional_rejects_nonmatrix_points(points):
-    with pytest.raises(ValueError, match=r"shape \(n, d\)"):
-        ValueFunctional().validate_collocation_points(points)
-
-
-@pytest.mark.parametrize("cls", [ValueFunctional, LaplacianFunctional])
-def test_functional_is_available_from_package_root(cls):
-    import grekic
-
-    assert getattr(grekic, cls.__name__) is cls
-
-
-def test_laplacian_functional_validates_point_matrix_shape():
-    LaplacianFunctional().validate_collocation_points(np.array([[0.0, 1.0], [1.0, 0.0]]))
-
-    with pytest.raises(ValueError, match=r"shape \(n, d\)"):
-        LaplacianFunctional().validate_collocation_points(np.array([0.0, 1.0]))
-
-
-def test_linear_combination_functional_stores_validated_terms():
-    functional = LinearCombinationFunctional(
+def _pair(a, b):
+    return CollocationData(
         (
-            FunctionalTerm(-2.0, LaplacianFunctional()),
-            FunctionalTerm(0.5, ValueFunctional()),
-        )
-    )
-
-    functional.validate_collocation_points(np.array([[0.0], [1.0]]))
-
-    assert functional.name == "linear_combination"
-    assert functional.to_dict() == {
-        "type": "linear_combination",
-        "terms": [
-            {
-                "coefficient": -2.0,
-                "functional": {"type": "laplacian"},
-            },
-            {
-                "coefficient": 0.5,
-                "functional": {"type": "value"},
-            },
-        ],
-    }
-    json.dumps(functional.to_dict(), allow_nan=False)
-
-
-def test_second_order_elliptic_functional_has_expected_terms():
-    functional = second_order_elliptic_functional(
-        diffusion=2.0,
-        reaction=0.5,
-    )
-
-    assert functional == LinearCombinationFunctional(
-        (
-            FunctionalTerm(-2.0, LaplacianFunctional()),
-            FunctionalTerm(0.5, ValueFunctional()),
+            FunctionalConditions("a", [[1.0, 0.0]], [0.0], a),
+            FunctionalConditions("b", [[1.0, 0.0]], [1.0], b),
         )
     )
 
 
-def test_linear_combination_functional_rejects_invalid_terms():
-    with pytest.raises(ValueError, match="at least one term"):
-        LinearCombinationFunctional(())
-    with pytest.raises(TypeError, match="FunctionalTerm objects"):
-        LinearCombinationFunctional((ValueFunctional(),))
-
-
-def test_functional_term_validates_coefficient_and_functional():
-    with pytest.raises(ValueError, match="coefficient must be finite"):
-        FunctionalTerm(np.inf, ValueFunctional())
-    with pytest.raises(TypeError, match="must be a LinearFunctional"):
-        FunctionalTerm(1.0, object())
-
-
-def test_directional_derivative_functional_owns_immutable_directions_and_restricts():
-    raw_directions = np.array([[2.0, 0.0], [0.0, -3.0], [1.0, 1.0]])
-    functional = DirectionalDerivativeFunctional(raw_directions)
-    raw_directions[0, 0] = 99.0
-
-    assert isinstance(functional, LinearFunctional)
-    assert functional.name == "directional_derivative"
-    assert functional.n_directions == 3
-    assert functional.dim == 2
-    assert functional.directions.flags.writeable is False
-    np.testing.assert_array_equal(
-        functional.directions,
-        [[2.0, 0.0], [0.0, -3.0], [1.0, 1.0]],
-    )
-    functional.validate_collocation_points(np.zeros((3, 2)))
-    with pytest.raises(ValueError, match="must match directions shape"):
-        functional.validate_collocation_points(np.zeros((2, 2)))
-
-    restricted = functional.restrict([2, 0])
-    assert isinstance(restricted, DirectionalDerivativeFunctional)
-    np.testing.assert_array_equal(restricted.directions, [[1.0, 1.0], [2.0, 0.0]])
-    json.dumps(functional.to_dict(), allow_nan=False)
-
-
-def test_neumann_and_robin_functionals_preserve_normals_and_validate():
-    normals = np.array([[2.0, 0.0], [0.0, 3.0]])
-    neumann = neumann_functional(normals)
-    assert isinstance(neumann, DirectionalDerivativeFunctional)
-    np.testing.assert_array_equal(neumann.directions, normals)
-
-    robin = robin_functional(normals, alpha=1.5, beta=0.5)
-    assert isinstance(robin, LinearCombinationFunctional)
-    assert len(robin.terms) == 2
-    assert robin.terms[0] == FunctionalTerm(1.5, ValueFunctional())
-    assert robin.terms[1].coefficient == 0.5
-    assert robin.terms[1].functional == neumann
-
-    data = CollocationData(
+def test_training_duplicates_use_actual_parameters_only_if_comparable():
+    a = DirectionalDerivativeFunctional([[1, 0]])
+    b = DirectionalDerivativeFunctional([[0, 1]])
+    assert a.to_dict() == b.to_dict()
+    _pair(a, b).validate_unique()
+    _pair(ValueFunctional(), PartialDerivativeFunctional((0, 0))).validate_unique()
+    _pair(_Opaque(1), _Opaque(1)).validate_unique()
+    _pair(_Comparable(1), _Comparable(2)).validate_unique()
+    for pair in [
+        (a, a),
+        (_Comparable(1), _Comparable(1)),
         (
-            FunctionalConditions(
-                name="robin_bc",
-                collocation_points=np.array([[1.0, 0.0], [0.0, 1.0]]),
-                targets=np.array([0.0, 1.0]),
-                functional=robin,
-            ),
-        )
-    )
-    cond = data.condition(1)
-    assert isinstance(cond.functional, LinearCombinationFunctional)
-    np.testing.assert_array_equal(
-        cond.functional.terms[1].functional.directions,
-        [[0.0, 3.0]],
-    )
+            second_order_elliptic_functional(1),
+            second_order_elliptic_functional(lambda _: [1]),
+        ),
+    ]:
+        with pytest.raises(ValueError, match="Duplicate observation"):
+            _pair(*pair).validate_unique()
 
 
-def test_neumann_and_robin_reject_degenerate_parameters():
-    normals = np.array([[2.0, 0.0], [0.0, 3.0]])
-    with pytest.raises(ValueError, match="nonzero"):
-        neumann_functional(np.array([[0.0, 0.0], [1.0, 0.0]]))
-    with pytest.raises(ValueError, match="At least one of alpha and beta"):
-        robin_functional(normals, alpha=0.0, beta=0.0)
+def test_cross_group_and_intra_group_bound_parameters_compared_by_row():
+    X = np.array([[1.0, 2.0], [1.0, 2.0], [1.0, 2.0]])
+    directions = [[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]
+    for coeff, duplicate in [([1.0, 1.0, 2.0], False), ([1.0, 2.0, 1.0], True)]:
+        f = robin_functional(directions, alpha=coeff, beta=1)
+        data = CollocationData((FunctionalConditions("bc", X, [0, 0, 0], f),))
+        if duplicate:
+            with pytest.raises(ValueError, match="Duplicate"):
+                data.validate_unique()
+        else:
+            data.validate_unique()
+
+
+@pytest.mark.parametrize("which", ["reaction", "alpha", "beta"])
+@pytest.mark.parametrize("zero", [[0.0], lambda x: np.zeros(len(x)), lambda x: 0.0])
+def test_equal_bound_parameters_cannot_bypass_duplicate_detection(which, zero):
+    def functional(value):
+        if which == "reaction":
+            return g.second_order_elliptic_functional(1.0, value)
+        return g.robin_functional([[1.0]], **{which: value})
+
+    groups = tuple(
+        g.FunctionalConditions(str(i), [[0.25]], [float(i)], functional(value))
+        for i, value in enumerate((0.0, zero))
+    )
+    s = g.GreKCollocator(
+        g.GeneralizedKernelEvaluator(g.GaussianKernel()), g.BetaGreedyPointSelectionRule(1.0), 1
+    )
+    data = g.CollocationData(groups)
+    with pytest.raises(ValueError, match="Duplicate"):
+        data.validate_unique()
+    with pytest.raises(ValueError, match="Conflicting"):
+        data.deduplicate()
+    s.fit(data)
+    assert s.n_selected_ == 1

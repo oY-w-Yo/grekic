@@ -6,6 +6,7 @@ import math
 import pickle
 import time
 import warnings
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -13,26 +14,21 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 
 from .expansion import NewtonBasis, NewtonExpansion
+from .greedy.history import _residual_metrics
+from .utils._json import json_summary
 from .utils.validation import validate_nonnegative_float, validate_positive_int
 
 
-def _json_value(x):
-    """Build an independent JSON tree, without changing numeric model records."""
-    if type(x) is float and math.isfinite(x):
-        return x
-    if type(x) is int or type(x) is str or type(x) is bool or x is None:
-        return x
-    if isinstance(x, dict):
-        return {key: _json_value(value) for key, value in x.items()}
-    if isinstance(x, (list, tuple)):
-        return [_json_value(v) for v in x]
-    if isinstance(x, np.ndarray):
-        return _json_value(x.tolist())
-    if isinstance(x, np.generic):
-        x = x.item()
-    if isinstance(x, float) and not math.isfinite(x):
-        return None if math.isnan(x) else ("inf" if x > 0 else "-inf")
-    return x
+def _verification_metrics(record, prefix, newton, representer, delta):
+    discrepancy = _residual_metrics(delta)
+    return {
+        "recorded": {key: record[prefix + key] for key in ("residual_rmse", "residual_max")},
+        "newton": _residual_metrics(newton),
+        "representer": _residual_metrics(representer),
+        "discrepancy_rmse": discrepancy["residual_rmse"],
+        "discrepancy_max": discrepancy["residual_max"],
+        "discrepancy_argmax": int(np.argmax(np.abs(delta))),
+    }
 
 
 def _stats(values, *, include_values=True):
@@ -44,13 +40,12 @@ def _stats(values, *, include_values=True):
     a, b = float(ordered[lo]), float(ordered[hi])
     pair = a + b
     median = pair / 2 if math.isfinite(pair) else a / 2 + b / 2
+    scale = np.max(np.abs(values))
     try:
         mean = math.fsum(values) / values.size
     except OverflowError:
-        from statistics import mean as exact_mean
-
-        mean = exact_mean(map(float, values))
-    scale = np.max(np.abs(values))
+        # A finite mean need not have a representable sum.
+        mean = (math.fsum(values / scale) / values.size) * scale
     with np.errstate(under="ignore", over="ignore"):
         norm = np.linalg.norm(values / scale) * scale if scale else 0.0
     stats = dict(
@@ -102,12 +97,16 @@ class _Solver:
             raise AttributeError(f"{name} is a read-only fit result.")
         super().__delattr__(name)
 
-    def _initialize(self):
+    def _numeric_options(self):
         budget_name = self._config_names[0]
-        budget = validate_positive_int(getattr(self, budget_name), name=budget_name)
-        setattr(self, budget_name, budget)
+        values = {budget_name: validate_positive_int(getattr(self, budget_name), name=budget_name)}
         for key in ("power_tol", *self._limits):
-            setattr(self, key, validate_nonnegative_float(getattr(self, key), name=key))
+            values[key] = validate_nonnegative_float(getattr(self, key), name=key)
+        return values
+
+    def _initialize(self):
+        for key, value in self._numeric_options().items():
+            setattr(self, key, value)
         self._check_options()
         self.n_selected_ = self.n_selected_full_ = 0
         self.stop_reason_ = "not_fitted"
@@ -136,36 +135,35 @@ class _Solver:
                 raise TypeError(f"{key} must provide rule_name, select and to_dict.")
 
     def _prepare_fit(self, kernel, preselected_indices):
-        """Snapshot mutable options before calling external code. Numerical
-        bounds are checked by the fitting layer on the actual values."""
+        """Snapshot the same effective values for fitting and reporting."""
         self._check_options()
         config = {name: getattr(self, name) for name in self._config_names}
-        common = {
-            name: getattr(self, name)
-            for name in ("retain_fit_state", "power_tol", "stopping_mode", *self._limits)
-        }
+        config.update(self._numeric_options())
+        config.update(retain_fit_state=self.retain_fit_state, stopping_mode=self.stopping_mode)
         point, model = self.point_selection_rule, self.model_selection_rule
         options = dict(
-            **common,
+            **{
+                name: config[name]
+                for name in ("retain_fit_state", "power_tol", "stopping_mode", *self._limits)
+            },
             point_selection_rule=point,
             model_selection_rule=model,
             preselected_indices=preselected_indices,
             max_terms=config[self._config_names[0]],
         )
         config.update(
-            common,
             kernel=kernel.to_dict(),
             point_selection=point.to_dict(),
             model_selection=model.to_dict(),
         )
-        return _json_value(config), options
+        return deepcopy(config), options
 
     def _publish(self, started, config, result, expansion, data, **attributes):
-        # Nothing reaches the instance until assembly and metadata validation succeed.
+        data_summary = deepcopy(data.to_dict())
         self.__dict__.update(
             **attributes,
             _fit_config=config,
-            _data_summary=_json_value(data.to_dict()),
+            _data_summary=data_summary,
             _expansion=expansion,
             _retained_state=result.retained_state,
             history_=result.history,
@@ -185,9 +183,15 @@ class _Solver:
         if not self.is_fitted_:
             raise RuntimeError(f"{type(self).__name__}.{method_name} called before fit().")
 
+    def _retention_requested(self):
+        if hasattr(self, "_fit_config"):
+            return self._fit_config["retain_fit_state"]
+        # Older compact archives have only the public switch.
+        return getattr(self, "_retained_at_fit", getattr(self, "retain_fit_state", False))
+
     def _require_fit_state(self, attr_name):
         self._require_fitted(attr_name)
-        if not getattr(self, "_fit_config", vars(self)).get("retain_fit_state", False):
+        if not self._retention_requested():
             raise RuntimeError(f"{attr_name} requires retain_fit_state=True before fit().")
         if getattr(self, "_retained_state", None) is None:
             raise RuntimeError(
@@ -218,14 +222,65 @@ class _Solver:
 
     def get_newton_expansion(self):
         """Extract the retained Newton factor without recomputing the Gram matrix."""
-        state = self.retained_state_
+        return self._newton_for(self.retained_state_, self.kernel_expansion_._terms)
+
+    def _newton_for(self, state, terms):
         indices = state.selected_candidate_indices
         lower = np.tril(state.basis_values[indices, :])
-        scales = getattr(self, "_selected_condition_scales", None)
-        if scales is None:
-            scales = np.ones(len(indices))
-        basis = NewtonBasis(self.kernel_expansion_._terms, lower, scales)
+        scales = self._basis_scales(len(indices))
+        basis = NewtonBasis(terms, lower, scales)
         return NewtonExpansion(basis, state.newton_coefficients)
+
+    def _representer_for(self, state, step):
+        if state.n_selected == self.n_selected_:
+            return self.kernel_expansion_
+        # A prefix solves its own triangular system. Truncating the final
+        # coefficients would generally give a different function.
+        terms = self.kernel_expansion_._terms
+        k = state.n_selected
+        try:
+            coeff = state.representer_coefficients()
+        except (FloatingPointError, ValueError) as exc:
+            raise type(exc)(f"Iteration {step} back substitution: {exc}") from exc
+        try:
+            return self._prefix_expansion(terms, k, coeff)
+        except FloatingPointError as exc:
+            raise FloatingPointError(f"Iteration {step} original scale restoration: {exc}") from exc
+
+    def verify_iteration(self, t: int):
+        """Re-evaluate both expansions on training observations at retained step t.
+
+        Requires retain_fit_state=True. The result is independent of the fit
+        history and prediction cache. Residuals are signed, in original units.
+        """
+        self._require_fit_state("verify_iteration")
+        state = self._retained_state.at_iteration(t)
+        step = int(t)
+        record = self.history_.records[step - 1].to_dict() if step else self._initial_quality
+        targets, evaluate, scales = self._verification_inputs()
+        if state.n_selected:
+            expansion = self._representer_for(state, step)
+            zr = evaluate(expansion)
+            zn = evaluate(self._newton_for(state, expansion._terms))
+        else:
+            zr = zn = np.zeros_like(targets)
+        with np.errstate(over="raise", invalid="raise"):
+            # Subtract predictions directly. Subtracting residuals can hide
+            # their difference when targets are much larger than both.
+            rn, rr, delta = targets - zn, targets - zr, zn - zr
+            prefix = "raw_" if scales is not None else ""
+            report = dict(
+                iteration=step,
+                n_selected=state.n_selected,
+                newton_residual=rn,
+                representer_residual=rr,
+                raw=_verification_metrics(record, prefix, rn, rr, delta),
+            )
+            if scales is not None:
+                report["normalized"] = _verification_metrics(
+                    record, "normalized_", rn / scales, rr / scales, delta / scales
+                )
+        return report
 
     def _predict(self, points):
         start = time.perf_counter()
@@ -245,17 +300,6 @@ class _Solver:
             "predict_wall_time_sec": self._predict_wall_time_sec,
         }
 
-    def _quality_block(self, quality, **fields):
-        from .greedy.model_fitting import meets_tolerances
-
-        block = dict(**fields, quality=quality)
-        options = {name: self._fit_config[name] for name in self._limits}
-        if any(options.values()):
-            block["meets_tolerance"] = meets_tolerances(
-                quality, **options, stopping_mode=self._fit_config["stopping_mode"]
-            )
-        return block
-
     def result_summary(self):
         """Return a strict JSON-ready snapshot of the fit, including all steps."""
         self._require_fitted("result_summary")
@@ -263,20 +307,20 @@ class _Solver:
             raise RuntimeError(
                 'Compact pickle has no fit diagnostics. Save the original with mode="full".'
             )
-        return _json_value(
+        if not hasattr(self, "_fit_config"):
+            raise RuntimeError("Legacy model has no fit configuration snapshot for this summary.")
+        return json_summary(
             {
                 "data": self._data_summary,
                 "solver_type": type(self).__name__,
                 "config": self._fit_config,
                 "stop_reason": self.stop_reason_,
                 "fit_time_sec": self.fit_time_sec,
-                "initial_model": self._quality_block(
-                    self._initial_quality, n_selected=self._n_initial
+                "initial_model": dict(n_selected=self._n_initial, quality=self._initial_quality),
+                "terminal_model": dict(
+                    n_selected=self.n_selected_full_, quality=self._terminal_quality
                 ),
-                "terminal_model": self._quality_block(
-                    self._terminal_quality, n_selected=self.n_selected_full_
-                ),
-                "model": self._quality_block(self._retained_quality, **self._model_fields()),
+                "model": dict(**self._model_fields(), quality=self._retained_quality),
                 "training_history": self.history_.records_to_dicts(),
             }
         )
@@ -286,6 +330,7 @@ class _Solver:
         mode = state.pop("_pickle_mode", "default")
         if not self.is_fitted_ or mode == "full":
             return state
+        state["_retained_at_fit"] = self._retention_requested()
         for field in ("point_selection_rule", "model_selection_rule"):
             if field in state:
                 state["_" + field + "_name"] = state[field].rule_name
@@ -302,6 +347,7 @@ class _Solver:
             "_fit_time_sec",
             "power_tol",
             "retain_fit_state",
+            "_retained_at_fit",
             "stopping_mode",
             "_point_selection_rule_name",
             "_model_selection_rule_name",

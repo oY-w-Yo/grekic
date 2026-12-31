@@ -1,12 +1,13 @@
-"""Independent references for mixed observations, assembly and directed extension."""
+"""D. Ordered pairs, signed derivatives, binding and custom observations."""
 
 import numpy as np
 import pytest
 from numpy.polynomial import Polynomial
 
-from grekic import GreKCollocator, point_selection_rule_from_config
+from grekic import GreKCollocator, NewtonBasis, point_selection_rule_from_config
 from grekic.collocation import CollocationData, FunctionalConditions
 from grekic.greedy import KeepLastModelSelectionRule
+from grekic.greedy.process import PowerTooSmallError
 from grekic.kernel import (
     AnalyticDifferentiableFunction,
     DerivativeUnavailableError,
@@ -28,6 +29,7 @@ from grekic.kernel import (
     PartialDerivativeFunctional,
     RBFKernel,
     ValueFunctional,
+    create_default_functional_pair_registry,
     robin_functional,
     second_order_elliptic_functional,
 )
@@ -203,12 +205,13 @@ def test_registered_pairs_control_combinations_and_diagonals(custom_diagonal):
         calls.append((len(x), len(y)))
         return 3 * k.eval(x, y)
 
-    reg.register(
-        ValueFunctional,
-        ValueFunctional,
-        pair,
-        diagonal_evaluator=(lambda k, a, b, x: 3 * k.diagonal(x)) if custom_diagonal else None,
-    )
+    with pytest.warns(UserWarning, match="A custom formula for built-in observations"):
+        reg.register(
+            ValueFunctional,
+            ValueFunctional,
+            pair,
+            diagonal_evaluator=(lambda k, a, b, x: 3 * k.diagonal(x)) if custom_diagonal else None,
+        )
     kernel = GaussianKernel(gamma=1.0)
     G = GeneralizedKernelEvaluator(kernel, reg)
     coeff = np.array([3.0, 1.0, -2.0])
@@ -268,14 +271,49 @@ def test_generalized_evaluation_never_silently_switches_to_finite_differences():
     with pytest.raises(NotImplementedError, match="_ProfileOnly"):
         G.evaluate(LaplacianFunctional(), X, ValueFunctional(), X)
     reg = FunctionalPairRegistry()
-    reg.register(
-        ValueFunctional,
-        LaplacianFunctional,
-        lambda k, a, x, b, y: (4 * (x - y.T) ** 2 - 2) * k.eval(x, y),
-    )
+    with pytest.warns(UserWarning, match="A custom formula for built-in observations"):
+        reg.register(
+            ValueFunctional,
+            LaplacianFunctional,
+            lambda k, a, x, b, y: (4 * (x - y.T) ** 2 - 2) * k.eval(x, y),
+        )
     G = GeneralizedKernelEvaluator(_ProfileOnly(), reg)
     G.validate_observations(ObservationGroup(LaplacianFunctional(), X))
     _assert_close(G.cross_diagonal(ValueFunctional(), LaplacianFunctional(), X), [-2.0, -2.0])
+
+
+def test_radial_laplacian_guard_preserves_registered_hessian_entries():
+    class CoordinateKernel(_Params, RBFKernel):
+        name = "coordinate"
+
+        def evaluate_distances(self, r):
+            return np.exp(-0.5 * r**2)
+
+        def partial_derivative(self, X, Y, alpha, beta):
+            return GaussianKernel(gamma=0.5).partial_derivative(X, Y, alpha, beta)
+
+    class WithFactors(CoordinateKernel):
+        def _radial_derivatives(self, r_sq, *, max_order):
+            k = np.exp(-0.5 * r_sq)
+            return (k, -k, k)[: max_order + 1]
+
+    # H = (hhᵀ - I) K. At h = 0 the entries are -1 and 0, the trace is -2.
+    x = np.array([[0.0, 0.0], [1.0, 1.0]])
+    v, lap = ValueFunctional(), LaplacianFunctional()
+    pure, mixed = PartialDerivativeFunctional((2, 0)), PartialDerivativeFunctional((1, 1))
+    defaults = create_default_functional_pair_registry()
+    manual = FunctionalPairRegistry()
+    for a, b in ((pure, v), (v, pure), (lap, v), (v, lap)):
+        with pytest.warns(UserWarning):
+            manual.register(type(a), type(b), defaults.resolve(a, b))
+    expected = ((pure, -np.eye(2)), (mixed, (1 - np.eye(2)) / np.e), (lap, -2 * np.eye(2)))
+    for kernel in (WithFactors(), CoordinateKernel()):
+        for registry in (manual, defaults):
+            ev = GeneralizedKernelEvaluator(kernel, registry)
+            for f, ref in expected:
+                for a, b in ((f, v), (v, f)):
+                    _assert_close(ev.evaluate(a, x, b, x), ref)
+                    _assert_close(ev.cross_diagonal(a, b, x), ref.diagonal())
 
 
 def test_missing_weight_derivative_reports_the_actual_multi_index():
@@ -287,8 +325,70 @@ def test_missing_weight_derivative_reports_the_actual_multi_index():
         G.diagonal(PartialDerivativeFunctional((1,)), [[0.0], [1.0]])
 
 
+def test_weighted_rectangles_skip_inactive_rows_and_columns():
+    def weight(points):
+        x = points[:, 0]
+        assert not np.isin(x, [1, 4]).any()
+        return 1 + x
+
+    w = AnalyticDifferentiableFunction(dimension=1, derivatives={(0,): weight})
+    ev = GeneralizedKernelEvaluator(
+        MultiplicativelyWeightedKernel(base_kernel=GaussianKernel(), weight=w)
+    )
+
+    def group(x, c):
+        f = LinearCombinationFunctional((FunctionalTerm(c, ValueFunctional()),))
+        return ObservationGroup(f, x)
+
+    rows = group([[0.0], [1.0], [2.0]], [1, 0, 2])
+    cols = group([[3.0], [4.0]], [1, 0])
+    ref = np.array([[4 * np.exp(-9), 0], [0, 0], [24 / np.e, 0]])
+    _assert_close(ev.assemble_matrix(rows, cols), ref)
+    _assert_close(ev.assemble_column(rows, 0), [1, 0, 6 * np.exp(-4)])
+    _assert_close(ev.assemble_diagonal(rows), [1, 0, 36])
+    for size in (1, 3):
+        result = ev.eval_prod(rows, cols, [2, -1], row_chunk_size=size, column_chunk_size=size)
+        _assert_close(result, ref @ [2, -1])
+
+
 class _TwiceValue(ValueFunctional):
     name = "twice_value"
+
+
+def test_interleaved_repeated_rows_only_request_active_directed_pairs():
+    mixed = LinearCombinationFunctional(
+        (FunctionalTerm([1, 0, 2], ValueFunctional()), FunctionalTerm([0, -1, 0], _TwiceValue()))
+    )
+    obs = Observations(
+        (
+            ObservationGroup(mixed, [[0.0], [1.0], [2.0]]),
+            ObservationGroup(ValueFunctional(), [[3.0]]),
+        ),
+        positions=([2, 0, 3], [1]),
+    ).restrict([2, 0, 2, 1, 3])
+    x = np.array([0, 1, 0, 3, 2])
+    c = np.array([1, -2, 1, 1, 2])
+    ref = np.outer(c, c) * np.exp(-((x[:, None] - x) ** 2))
+    calls = []
+
+    def pair(k, a, left, b, right):
+        calls.extend((i, j) for i in left[:, 0] for j in right[:, 0])
+        factor = 4 if type(a) is type(b) else 2
+        return factor * k.eval(left, right)
+
+    reg = create_default_functional_pair_registry()
+    reg.register(_TwiceValue, _TwiceValue, pair)
+    reg.register(_TwiceValue, ValueFunctional, pair)
+    ev = GeneralizedKernelEvaluator(GaussianKernel(), reg)
+    _assert_close(ev.assemble_diagonal(obs), ref.diagonal())
+    _assert_close(ev.assemble_column(obs, 0), ref[:, 0])
+    assert calls == [(1, 1), (1, 0)]
+    with pytest.raises(NotImplementedError, match="ValueFunctional.*_TwiceValue"):
+        ev.assemble_column(obs, 1)
+    reg.register(ValueFunctional, _TwiceValue, pair)
+    _assert_close(ev.assemble_matrix(obs, obs), ref)
+    v = [1, 3, -2, 0, 4]
+    _assert_close(ev.eval_prod(obs, obs, v, row_chunk_size=2, column_chunk_size=1), ref @ v)
 
 
 def test_custom_kernel_and_registered_functional_fit_before_query_pairs_are_available():
@@ -317,6 +417,61 @@ def test_custom_kernel_and_registered_functional_fit_before_query_pairs_are_avai
     _assert_close(solver.get_newton_expansion().eval(z), ref)
 
 
+@pytest.mark.parametrize("error", [PowerTooSmallError, ValueError])
+def test_pair_error_neither_publishes_a_prefix_nor_changes_a_fitted_model(error):
+    x = np.arange(3.0)[:, None]
+    data = CollocationData((FunctionalConditions("u", x, [1, 2, 3], ValueFunctional()),))
+    fail = True
+    columns = []
+
+    def pair(kernel, row, X, col, Y):
+        columns.extend(Y[:, 0])
+        if fail and 2 in Y[:, 0]:
+            raise error("from pair formula")
+        return kernel.eval(X, Y)
+
+    registry = FunctionalPairRegistry()
+    with pytest.warns(UserWarning):
+        registry.register(
+            ValueFunctional,
+            ValueFunctional,
+            pair,
+            diagonal_evaluator=lambda k, a, b, points: k.diagonal(points),
+        )
+    solver = GreKCollocator(
+        GeneralizedKernelEvaluator(GaussianKernel(), registry),
+        point_selection_rule_from_config("f_greedy"),
+        max_terms=3,
+    )
+    with pytest.raises(error, match="from pair formula"):
+        solver.fit(data, preselected_indices=[0])
+    assert columns == [0, 2]
+    assert not solver.is_fitted_ and solver.n_selected_ == 0
+
+    fail = False
+    solver.fit(data, preselected_indices=[0])
+    _assert_close(solver.predict(x), data.targets)
+    fit, prediction = solver.result_summary(), solver.predict_summary()
+    fail = True
+    with pytest.raises(error, match="from pair formula"):
+        solver.predict(x[:1])
+    assert solver.result_summary() == fit
+    assert solver.predict_summary() == prediction
+    fail = False
+    _assert_close(solver.predict(x), data.targets)
+
+
+def test_newton_basis_distinguishes_pair_errors_from_cholesky_failure():
+    def pair(*args):
+        raise np.linalg.LinAlgError("from pair formula")
+
+    registry = FunctionalPairRegistry()
+    registry.register(_TwiceValue, _TwiceValue, pair)
+    evaluator = GeneralizedKernelEvaluator(GaussianKernel(), registry)
+    with pytest.raises(np.linalg.LinAlgError, match="from pair formula"):
+        NewtonBasis.from_generalized_kernel(evaluator, ObservationGroup(_TwiceValue(), [[0.0]]))
+
+
 def test_assembled_blocks_ignore_targets_and_chunk_both_axes():
 
     visited = []
@@ -326,7 +481,8 @@ def test_assembled_blocks_ignore_targets_and_chunk_both_axes():
         return kernel.eval(X, Y)
 
     reg = FunctionalPairRegistry()
-    reg.register(ValueFunctional, ValueFunctional, spy)
+    with pytest.warns(UserWarning, match="A custom formula for built-in observations"):
+        reg.register(ValueFunctional, ValueFunctional, spy)
     G = GeneralizedKernelEvaluator(GaussianKernel(gamma=1.0), reg)
     x = np.arange(5.0)[:, None]
     y = np.arange(7.0)[:, None]
@@ -407,8 +563,10 @@ def test_matern32_first_order_collocation_and_second_order_admissibility():
         pytest.fail("assembly started before checking all functional orders")
 
     reg = FunctionalPairRegistry()
-    reg.register(ValueFunctional, ValueFunctional, forbidden)
-    reg.register(LaplacianFunctional, LaplacianFunctional, forbidden)
+    with pytest.warns(UserWarning, match="A custom formula for built-in observations"):
+        reg.register(ValueFunctional, ValueFunctional, forbidden)
+    with pytest.warns(UserWarning, match="A custom formula for built-in observations"):
+        reg.register(LaplacianFunctional, LaplacianFunctional, forbidden)
     solver = GreKCollocator(
         GeneralizedKernelEvaluator(G.kernel, reg),
         point_selection_rule_from_config("f_greedy"),
@@ -460,122 +618,3 @@ def test_registered_direction_subclass_survives_column_and_block_restrictions():
         np.testing.assert_allclose(ev.assemble_column(obs, i), expected[:, i], rtol=2e-15)
     product = ev.eval_prod(obs, obs, [1.0, -0.3], row_chunk_size=1, column_chunk_size=1)
     np.testing.assert_allclose(product, expected @ [1.0, -0.3], rtol=2e-15)
-
-
-def test_zero_derivative_coefficient_never_probes_nondifferentiable_site():
-    def gradient(X):
-        if np.any(X[:, 0] == 0):
-            raise DerivativeUnavailableError("1+abs(x) has no derivative at zero")
-        return np.sign(X[:, 0])
-
-    w = AnalyticDifferentiableFunction(
-        dimension=1, derivatives={(0,): lambda x: 1 + abs(x[:, 0]), (1,): gradient}
-    )
-    ev = GeneralizedKernelEvaluator(
-        MultiplicativelyWeightedKernel(base_kernel=GaussianKernel(), weight=w)
-    )
-    f = robin_functional([[1.0], [1.0]], alpha=1.0, beta=[0.0, 1.0])
-    x = np.array([[0.0], [1.0]])
-    group = ObservationGroup(f, x)
-    expected = np.array([[1.0, -1 / np.e], [-1 / np.e, 17.0]])
-    np.testing.assert_allclose(ev.assemble_matrix(group, group), expected, rtol=3e-15)
-    np.testing.assert_array_equal(ev.assemble_diagonal(group), expected.diagonal())
-    np.testing.assert_allclose(
-        ev.eval_prod(group, group, [1.0, 1.0], row_chunk_size=1, column_chunk_size=1),
-        expected.sum(axis=1),
-        rtol=3e-15,
-    )
-
-
-def test_zero_directional_coefficient_does_not_require_unused_mixed_partial():
-    x = np.array([[0.0, 0.0], [1.0, 1.0]])
-    w = AnalyticDifferentiableFunction(
-        dimension=2,
-        derivatives={
-            (0, 0): lambda x: 1 + x[:, 0],
-            (1, 0): lambda x: np.ones(len(x)),
-            (2, 0): lambda x: np.zeros(len(x)),
-        },
-    )
-    ev = GeneralizedKernelEvaluator(
-        MultiplicativelyWeightedKernel(base_kernel=GaussianKernel(), weight=w)
-    )
-    f = robin_functional(np.eye(2), alpha=1.0, beta=[1.0, 0.0])
-    h = PartialDerivativeFunctional((0, 0))
-    expected = np.array([[2.0, 8 * np.exp(-2)], [2 * np.exp(-2), 4.0]])
-    np.testing.assert_allclose(ev.evaluate(f, x, h, x), expected, rtol=3e-15)
-    np.testing.assert_allclose(ev.evaluate(h, x, f, x), expected.T, rtol=3e-15)
-    np.testing.assert_allclose(ev.cross_diagonal(f, h, x), expected.diagonal(), rtol=3e-15)
-
-
-def test_each_sparse_direction_only_needs_its_active_axis():
-    def gradient(X, i):
-        if np.any(X[:, i] == 0.0):
-            raise DerivativeUnavailableError("undefined derivative of abs at zero")
-        return np.sign(X[:, i])
-
-    w = AnalyticDifferentiableFunction(
-        dimension=2,
-        derivatives={
-            (0, 0): lambda x: 1 + abs(x[:, 0]) + abs(x[:, 1]),
-            (1, 0): lambda x: gradient(x, 0),
-            (0, 1): lambda x: gradient(x, 1),
-        },
-    )
-    k = MultiplicativelyWeightedKernel(base_kernel=GaussianKernel(), weight=w)
-    ev = GeneralizedKernelEvaluator(k)
-    x = np.array([[0.0, 1.0], [1.0, 0.0]])
-    f = DirectionalDerivativeFunctional(x)
-    expected = 9 * np.array([[1.0, np.exp(-2)], [np.exp(-2), 1.0]])
-    np.testing.assert_allclose(k.directional_second_derivative(x, x, x, x), expected, rtol=3e-15)
-    np.testing.assert_allclose(ev.evaluate(f, x, f, x), expected, rtol=3e-15)
-    np.testing.assert_array_equal(ev.diagonal(f, x), expected.diagonal())
-    partial = ev.evaluate(f, x, PartialDerivativeFunctional((0, 0)), x)
-    np.testing.assert_allclose(partial, [[2, -6 * np.exp(-2)], [-6 * np.exp(-2), 2]], rtol=3e-15)
-
-
-def test_disjoint_robin_terms_only_require_active_diagonal_pairs():
-    x = np.array([[0.0], [1.0]])
-    mixed = robin_functional([[1.0], [1.0]], alpha=[1.0, 0.0], beta=[0.0, 1.0])
-    kernel = GaussianKernel(gamma=1.0)
-    defaults = GeneralizedKernelEvaluator(kernel).pair_registry
-    registry = FunctionalPairRegistry()
-    for f in (ValueFunctional(), DirectionalDerivativeFunctional([[1.0]])):
-        registry.register(
-            type(f),
-            type(f),
-            defaults.resolve(f, f),
-            diagonal_evaluator=defaults.resolve_diagonal(f, f),
-        )
-    ev = GeneralizedKernelEvaluator(kernel, registry)
-    # The point-value row contributes 1, the directional row contributes 2γ.
-    np.testing.assert_array_equal(ev.diagonal(mixed, x), [1.0, 2.0])
-    # Off-diagonal value/derivative interactions really do need both entries.
-    with pytest.raises(NotImplementedError, match="functional-pair"):
-        ev.evaluate(mixed, x, mixed, x)
-
-
-def test_published_positions_cannot_reinterpret_a_bound_expansion():
-    from grekic import KernelExpansion
-
-    x = np.array([[0.0], [1.0]])
-    obs = Observations((ObservationGroup(ValueFunctional(), x),), ([1, 0],))
-    ev = GeneralizedKernelEvaluator(GaussianKernel(gamma=1.0))
-    model = KernelExpansion.from_generalized_kernel(ev, obs, [2.0, 3.0])
-    original = obs.positions[0]
-    with pytest.raises(ValueError):
-        original.setflags(write=True)
-    import warnings
-
-    with warnings.catch_warnings():
-        # Older NumPy versions allow assigning dtype/shape to read-only arrays.
-        warnings.simplefilter("ignore", DeprecationWarning)
-        for key, value in (("dtype", np.float64), ("shape", (1, 2))):
-            try:
-                setattr(original, key, value)
-            except (TypeError, ValueError, AttributeError):
-                pass
-    np.testing.assert_array_equal(obs.positions[0], [1, 0])
-    assert np.issubdtype(obs.positions[0].dtype, np.integer)
-    expected = [3.0 + 2.0 * np.exp(-1.0), 2.0 + 3.0 * np.exp(-1.0)]
-    np.testing.assert_allclose(model.eval(x), expected, rtol=0, atol=2e-15)

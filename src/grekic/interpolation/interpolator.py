@@ -15,7 +15,7 @@ from ..greedy.model_fitting import fit_greedy_model
 from ..greedy.model_selection import BaseModelSelectionRule, BestScoreModelSelectionRule
 from ..greedy.path_construction import GreedyState, compute_newton_basis_values
 from ..kernel.kernels import Kernel, _training_columns
-from ..utils.validation import _real_result, validate_index_range, validate_positive_int
+from ..utils.validation import _checked_result, validate_index_range, validate_positive_int
 from .samples import TrainingData, build_training_data
 
 
@@ -34,22 +34,23 @@ class GreedySolverState(GreedyState):
         return self.representer_coefficients()
 
 
+def _display_budget(max_centers: int) -> str:
+    try:
+        return str(max_centers)
+    except ValueError:
+        # A valid budget can exceed Python's decimal conversion limit.
+        return "<too large to display>"
+
+
 def _condition(kernel, centers):
     n = len(centers)
-    gram = _real_result(kernel.eval(centers, centers), (n, n), "Condition Gram matrix")
-    if not np.isfinite(gram).all():
-        warnings.warn(
-            "Nonfinite Gram matrix. Cannot estimate the condition number.",
-            RuntimeWarning,
-            stacklevel=3,
-        )
-        return np.nan
+    gram = _checked_result(kernel.eval(centers, centers), (n, n), "Condition Gram matrix")
     # A finite Gram matrix need not have representable eigenvalues.
-    # An exact binary rescaling leaves the condition number invariant.
+    # The condition number is invariant under positive scalar multiplication.
     magnitude = max(float(gram.max()), -float(gram.min()))
     limits = np.finfo(float)
     if magnitude >= limits.max / len(gram) or 0 < magnitude < limits.tiny:
-        gram = np.ldexp(gram, -np.frexp(magnitude)[1])
+        gram = gram / magnitude
     # In the usual symmetric case, avoid both overflow and subnormal rounding.
     if not np.array_equal(gram, gram.T):
         average = gram * 0.5 + gram.T * 0.5
@@ -126,7 +127,7 @@ class GreKInterpolator(_Solver):
         print(
             "[GreKInterpolator] started "
             f"n_training_points={training_data.n_training_points} "
-            f"max_centers={self.max_centers} "
+            f"max_centers={_display_budget(self.max_centers)} "
             f"point_selection={self.point_selection_rule.rule_name} "
             f"model_selection={self.model_selection_rule.rule_name}"
         )
@@ -136,7 +137,7 @@ class GreKInterpolator(_Solver):
             return
         print(
             "[GreKInterpolator] progress "
-            f"iteration={record.iteration}/{config['max_centers']} "
+            f"iteration={record.iteration}/{_display_budget(config['max_centers'])} "
             f"selected_candidate_index={record.selected_candidate_index} "
             f"residual_rmse={record.residual_rmse:.6e} "
             f"residual_max={record.residual_max:.6e} "
@@ -239,6 +240,18 @@ class GreKInterpolator(_Solver):
     def predict(self, X):
         """Evaluate the retained approximation at X."""
         return self._predict(X)
+
+    @staticmethod
+    def _basis_scales(k):
+        return np.ones(k)
+
+    @staticmethod
+    def _prefix_expansion(terms, k, coeff):
+        return KernelExpansion.from_kernel(terms.backend, terms.centers[:k], coeff)
+
+    def _verification_inputs(self):
+        data = self._training_data
+        return data.y_candidates, lambda expansion: expansion.eval(data.X_candidates), None
 
     @property
     def selected_centers_(self):

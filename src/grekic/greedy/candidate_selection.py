@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from decimal import Decimal, localcontext
-from fractions import Fraction
 
 import numpy as np
 
@@ -25,8 +23,8 @@ class PointSelectionResult:
     """
 
     candidate_index: int
-    score: float | None = None
-    log_score: float | None = None
+    score: int | float | None = None
+    log_score: int | float | None = None
     abs_residual: float | None = None
     power: float | None = None
     rule_name: str | None = None
@@ -179,105 +177,48 @@ class BetaGreedyPointSelectionRule(BasePointSelectionRule):
         # Only a true zero can be reported with log_score = -inf.
         if np.isnan(peak) or peak == np.inf or (peak == -np.inf and np.any((x > 0) & (y > 0))):
             raise ValueError("Winning log-score exceeds the supported floating-point range.")
-        if peak == -np.inf:
-            # All scores are genuinely zero. Use actual power even if an
-            # explicit floor was supplied for computing the scores.
-            positive = indices[p[indices] > 0]
-            idx = positive[0] if positive.size else indices[0]
-            return int(idx), 0.0, -np.inf
+        # Break only actual floating-point ties. The preference uses the
+        # original power, including when a scoring floor is active.
+        i = int(logs.argmax())
+        if p[indices[i]] == 0:
+            preferred = (logs == peak) & (p[indices] > 0)
+            if preferred.any():
+                i = int(preferred.argmax())
+        log_ratio = ratio[i] if b > 1 and close[i] else None
+        score = 0.0 if peak == -np.inf else self._raw_score(x[i], y[i], peak, log_ratio)
+        return int(indices[i]), float(score), float(peak)
 
-        # Logs of positive binary64 inputs have magnitude < 745. Recheck
-        # potential ordering changes from log rounding and the multiply-adds.
-        # This margin only triggers refinement; it never declares a tie.
-        scale = 1.0 if b == np.inf else max(1.0, b)
-        margin = 16 * 745 * np.finfo(float).eps * scale
-        possible = np.flatnonzero(logs >= peak - margin)
-        if possible.size > 1:
-            # Visit positive-power candidates first. A strict comparison still
-            # allows a zero-power candidate with a higher score to win.
-            pos = p[indices[possible]] > 0
-            if not np.all(pos):
-                possible = np.concatenate((possible[pos], possible[~pos]))
-            i = _refine_maximum(x, y, b, possible)
-        else:
-            i = possible[0]
-        score = self._raw_score(x[i], y[i], logs[i])
-        return int(indices[i]), float(score), float(logs[i])
-
-    def _raw_score(self, x, y, log_score):
-        """Evaluate the ordinary score only for the winning candidate."""
+    def _raw_score(self, x, y, log_score, log_ratio):
+        """Report a score in ordinary units without using it to re-rank."""
         b = self.beta
-        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        with np.errstate(over="ignore", under="ignore"):
             if b == np.inf:
                 return x / y
             if x == y:
                 return x
-            # A rounded logarithm can exponentiate to infinity even when
-            # the exact score is the largest representable number. Resolve
-            # the two range boundaries from the original winning inputs.
-            if log_score > 711:
-                return np.inf
-            if log_score < -750:
-                return 0.0
-            if abs(log_score) >= 700:
-                with localcontext() as ctx:
-                    ctx.prec = 64
-                    a, p = Decimal.from_float(float(x)), Decimal.from_float(float(y))
-                    return float(p * (a / p) ** Decimal.from_float(b))
             if b == 0.5:
                 return np.sqrt(x) * np.sqrt(y)
             if b < 1:
-                # A weighted geometric mean lies between the inputs.
-                return min(max(x**b * y ** (1 - b), min(x, y)), max(x, y))
-            # P * (a/P)**beta avoids multiplying zero by infinity. A high
-            # exponent amplifies ratio rounding, so use the refined log.
-            if b <= 64:
-                factor = (x / y) ** b
-                result = y * factor
-                if np.isfinite(result) and factor >= np.finfo(float).tiny:
-                    return result
+                # Scale by the larger input to keep the mean in range.
+                hi, lo, weight = (x, y, 1 - b) if x > y else (y, x, b)
+                ratio = lo / hi
+                if ratio >= np.finfo(float).tiny:
+                    return hi * ratio**weight
+                # A tiny ratio may have lost all significant digits.
+                return x**b * y ** (1 - b)
+            if log_ratio is not None:
+                # Near unity, rounding x/y before exponentiation can turn
+                # a finite near-maximum score into an overflow.
+                if b <= 2:
+                    return x + x * np.expm1((b - 1) * log_ratio)
+                return np.exp(log_score)
+            if b > 2 and 1 < x < y:
+                half = (x / y) ** ((b - 1) / 2)
+                return (x * half) * half
+            factor = (x / y) ** (b - 1)
+            if 0 < factor < np.inf:
+                return x * factor
             return np.exp(log_score)
-
-
-def _refine_maximum(x, y, beta, candidates):
-    """Distinguish close scores, keeping the first index on an exact tie."""
-    if beta == np.inf and np.array_equal(x[candidates], y[candidates]):
-        return candidates[0]
-    if np.all(y[candidates] == y[candidates[0]]):
-        return candidates[x[candidates].argmax()]
-    if np.all(x[candidates] == x[candidates[0]]):
-        values = y[candidates]
-        return candidates[values.argmax() if beta < 1 else values.argmin()]
-
-    # Comparing the nth powers removes roots for beta=m/n. For f/P,
-    # (m,n)=(1,0) directly yields x/y. Fraction uses the exact input bits.
-    m, n = (1, 0) if beta == np.inf else beta.as_integer_ratio()
-    # For distinct pairs to tie, the ratios of the two x values and
-    # the two y values must be t**(m-n) and t**m for one rational t,
-    # since gcd(m,n)=1. A reduced ratio of positive binary64 inputs
-    # has numerator and denominator below 2**2098, so a nontrivial
-    # tie cannot require exponents of magnitude 2098 or greater.
-    if max(m, abs(n - m)) < 2098:
-
-        def score(i):
-            return Fraction(float(x[i])) ** m * Fraction(float(y[i])) ** (n - m)
-
-        return max(candidates, key=score)
-
-    # A general binary64 beta can have a denominator exceeding 2**1000.
-    # Avoid huge integer powers by refining logarithms at higher precision.
-    with localcontext() as ctx:
-        b = Decimal.from_float(beta)
-        # With equal ratios and large beta, log(P) decides the order. For
-        # tiny beta and equal P, the smaller ratio term breaks the tie.
-        ctx.prec = 60 + abs(b.adjusted())
-
-        def log_score(i):
-            a = Decimal.from_float(float(x[i]))
-            p = Decimal.from_float(float(y[i]))
-            return p.ln() + b * (a / p).ln()
-
-        return max(candidates, key=log_score)
 
 
 def point_selection_rule_from_config(

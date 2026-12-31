@@ -1,17 +1,37 @@
 import inspect
 
 import numpy as np
+import pytest
 
 import grekic
-from grekic.collocation import GreKCollocator
-from grekic.greedy import BetaGreedyPointSelectionRule
-from grekic.interpolation import (
-    GreedySolverState,
-    GreKInterpolator,
-    TrainingData,
-    build_training_data,
+from grekic.greedy import (
+    BaseModelSelectionRule,
+    BasePointSelectionRule,
+    BestScoreModelSelectionRule,
+    BetaGreedyPointSelectionRule,
+    PointSelectionResult,
+    path_construction,
+    process,
 )
+from grekic.interpolation import GreKInterpolator
 from grekic.kernel import GaussianKernel
+
+
+def test_process_compatibility_and_optional_scores():
+    for name in (
+        "GreedyState",
+        "run_greedy_process",
+        "compute_newton_basis_values",
+        "PowerTooSmallError",
+        "GreedyProcessResult",
+    ):
+        assert getattr(process, name) is getattr(path_construction, name)
+    assert issubclass(BetaGreedyPointSelectionRule, BasePointSelectionRule)
+    assert issubclass(BestScoreModelSelectionRule, BaseModelSelectionRule)
+    new = PointSelectionResult(2, abs_residual=1.0, power=4.0, rule_name="custom")
+    assert new == PointSelectionResult(2, None, None, 1.0, 4.0, "custom", None)
+    with pytest.raises(TypeError):
+        PointSelectionResult(0)
 
 
 def _solver() -> GreKInterpolator:
@@ -20,16 +40,6 @@ def _solver() -> GreKInterpolator:
         point_selection_rule=grekic.point_selection_rule_from_config("f_greedy"),
         max_centers=2,
     )
-
-
-def test_package_root_matches_canonical_subpackages():
-    assert grekic.GreKInterpolator is GreKInterpolator
-    assert grekic.GreKCollocator is GreKCollocator
-    assert grekic.GreedySolverState is GreedySolverState
-    assert grekic.TrainingData is TrainingData
-    assert grekic.build_training_data is build_training_data
-    assert grekic.GaussianKernel is GaussianKernel
-    assert grekic.BetaGreedyPointSelectionRule is BetaGreedyPointSelectionRule
 
 
 def test_grek_interpolator_constructor_signature():
@@ -126,17 +136,23 @@ def test_public_imports_preserve_identity_across_move():
     from pathlib import Path
 
     baseline = json.loads(Path(__file__).with_name("public_d42e234.json").read_text())
+    removed = {"PolynomialKernel"}
     seen = {}
     for path, names in baseline.items():
         module = importlib.import_module(path)
-        for name in names.split():
+        expected = set(names.split()) - removed
+        assert not any(hasattr(module, name) for name in removed)
+        for name in expected:
             obj = getattr(module, name)
+            if name in {"LaplacianFunctional", "ValueFunctional"}:
+                assert obj.__name__ == name
             assert seen.setdefault(name, obj) is obj, (name, path)
         if hasattr(module, "__all__"):
-            assert set(names.split()) <= set(module.__all__)
+            assert expected <= set(module.__all__)
+            assert removed.isdisjoint(module.__all__)
     new = {"PartialDerivativeFunctional", "NewtonBasis", "NewtonExpansion", "KernelExpansion"}
-    assert len(grekic.__all__) == 56
-    assert set(grekic.__all__) == set(baseline["grekic"].split()) | new
+    assert len(grekic.__all__) == 55
+    assert set(grekic.__all__) == (set(baseline["grekic"].split()) - removed) | new
     for name in new:
         package = grekic.kernel if name == "PartialDerivativeFunctional" else grekic.expansion
         assert getattr(grekic, name) is getattr(package, name)

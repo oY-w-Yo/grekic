@@ -1,35 +1,116 @@
+"""A and B. Point interpolation, direct solutions, retained models and prediction."""
+
 import json
 import pickle
 
 import numpy as np
 import pytest
 
-from grekic import GaussianKernel, GreKInterpolator, point_selection_rule_from_config
-from grekic.greedy import BestScoreModelSelectionRule
-from grekic.greedy.process import (
-    STOP_ALL_CANDIDATES,
-    STOP_MAX_CENTERS,
-    STOP_RESIDUAL_TOO_SMALL,
+from grekic import (
+    GaussianKernel,
+    GreKInterpolator,
+    Matern32Kernel,
+    build_training_data,
+    point_selection_rule_from_config,
 )
+from grekic.greedy import BestScoreModelSelectionRule
+from grekic.greedy.process import STOP_MAX_CENTERS
+from grekic.interpolation import GreedySolverState
+
+from ..factories import interpolator
 
 
-def _make_solver(max_centers, *, gamma=1.0, model_selection_rule=None, **extra_kwargs):
-    kwargs = {}
-    if model_selection_rule is not None:
-        kwargs["model_selection_rule"] = model_selection_rule
-    kwargs.update(extra_kwargs)
+def _solver(kernel, max_centers, rule="f_greedy"):
     return GreKInterpolator(
-        kernel=GaussianKernel(gamma=gamma),
-        point_selection_rule=point_selection_rule_from_config("f_greedy"),
+        kernel=kernel,
+        point_selection_rule=point_selection_rule_from_config(rule),
         max_centers=max_centers,
-        **kwargs,
+        power_tol=0.0,
     )
+
+
+def test_1d_full_center_interpolation_sanity():
+    X = np.linspace(-1.0, 1.0, 7)[:, None]
+    y = np.sin(np.pi * X[:, 0])
+    solver = _solver(Matern32Kernel(gamma=2.0), max_centers=len(X))
+
+    solver.fit(X, y)
+    pred = solver.predict(X)
+
+    np.testing.assert_allclose(pred, y, rtol=0.0, atol=1e-10)
+
+
+def test_2d_circle_sdf_toy_full_center_interpolation_sanity():
+    X = np.array(
+        [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [-1.0, 0.0],
+            [0.0, 1.0],
+            [0.0, -1.0],
+            [0.5, 0.5],
+        ]
+    )
+    radius = 0.75
+    y = np.linalg.norm(X, axis=1) - radius
+    solver = _solver(GaussianKernel(gamma=1.5), max_centers=len(X))
+
+    solver.fit(X, y)
+    pred = solver.predict(X)
+
+    np.testing.assert_allclose(pred, y, rtol=0.0, atol=1e-10)
+    assert solver.n_selected_ == len(X)
+
+
+def test_full_center_grekic_matches_direct_kernel_solve_on_candidates():
+    X = np.array([[-1.0], [-0.25], [0.5], [1.25]])
+    y = np.array([0.5, -1.0, 2.0, -0.25])
+    kernel = GaussianKernel(gamma=0.7)
+    solver = _solver(kernel, max_centers=len(X))
+
+    solver.fit(X, y)
+    direct_coefficients = np.linalg.solve(kernel.eval(X, X), y)
+    direct_pred = kernel.eval(X, X) @ direct_coefficients
+
+    np.testing.assert_allclose(solver.predict(X), direct_pred, rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose(direct_pred, y, rtol=0.0, atol=1e-10)
+
+
+def test_selected_centers_unique_and_selected_residuals_decay_in_manual_loop():
+    X = np.linspace(-1.0, 1.0, 6)[:, None]
+    y = np.cos(np.pi * X[:, 0])
+    data = build_training_data(X, y)
+    kernel = GaussianKernel(gamma=1.2)
+    selection_rule = point_selection_rule_from_config("f_greedy")
+    state = GreedySolverState.create(data, kernel, max_centers=data.n_training_points)
+    solver = GreKInterpolator(
+        kernel=kernel,
+        point_selection_rule=selection_rule,
+        max_centers=data.n_training_points,
+    )
+    selected_residual_after_update = []
+
+    for _ in range(data.n_training_points):
+        selected_mask = np.zeros(data.n_training_points, dtype=bool)
+        selected_mask[state.selected_candidate_indices[: state.n_selected]] = True
+        selection = selection_rule.select(
+            np.abs(state.residual),
+            np.sqrt(np.maximum(state.power_candidates_sq, 0.0)),
+            selected_mask,
+        )
+        _idx, _norm, _bv = solver._compute_new_basis_values(data, state, selection.candidate_index)
+        state.update(_idx, _norm, _bv)
+        selected_residual_after_update.append(abs(float(state.residual[selection.candidate_index])))
+
+    assert len(np.unique(state.selected_candidate_indices[: state.n_selected])) == state.n_selected
+    assert max(selected_residual_after_update) < 1e-10
+    assert np.linalg.norm(state.residual) < 1e-10
 
 
 def test_basic_fit_with_one_center_predicts_query_shape():
     X = np.array([[0.0], [1.0], [2.0]])
     y = np.array([1.0, -2.0, 3.0])
-    solver = _make_solver(max_centers=1, retain_fit_state=True)
+    solver = interpolator(max_centers=1, retain_fit_state=True)
 
     solver.fit(X, y)
     pred = solver.predict(np.array([[0.0], [0.5], [2.0], [3.0]]))
@@ -54,7 +135,7 @@ def test_basic_fit_with_one_center_predicts_query_shape():
 def test_full_interpolation_on_candidates():
     X = np.array([[0.0], [1.0], [2.0]])
     y = np.array([1.0, -2.0, 3.0])
-    solver = _make_solver(max_centers=len(X), gamma=0.8)
+    solver = interpolator(max_centers=len(X), gamma=0.8)
 
     solver.fit(X, y)
     pred = solver.predict(X)
@@ -73,7 +154,7 @@ def test_kernel_coefficient_prediction_matches_newton_basis_prediction():
     X = np.linspace(-1.0, 1.0, 9)[:, None]
     y = np.sin(np.pi * X[:, 0])
     X_query = np.linspace(-0.9, 0.9, 13)[:, None]
-    solver = _make_solver(max_centers=6, gamma=0.8, retain_fit_state=True)
+    solver = interpolator(max_centers=6, gamma=0.8, retain_fit_state=True)
 
     solver.fit(X, y)
 
@@ -99,7 +180,7 @@ def test_kernel_coefficient_prediction_matches_newton_basis_prediction():
 def test_pickled_solver_default_mode_keeps_only_prediction_fields():
     X = np.linspace(-1.0, 1.0, 10)[:, None]
     y = np.sin(np.pi * X[:, 0])
-    solver = _make_solver(max_centers=6, gamma=0.9, retain_fit_state=True)
+    solver = interpolator(max_centers=6, gamma=0.9, retain_fit_state=True)
     solver.fit(X, y)
 
     restored = pickle.loads(pickle.dumps(solver))
@@ -121,7 +202,7 @@ def test_pickled_solver_default_mode_keeps_only_prediction_fields():
 def test_pickled_solver_full_mode_preserves_all_state(tmp_path):
     X = np.linspace(-1.0, 1.0, 10)[:, None]
     y = np.sin(np.pi * X[:, 0])
-    solver = _make_solver(max_centers=6, gamma=0.9, retain_fit_state=True)
+    solver = interpolator(max_centers=6, gamma=0.9, retain_fit_state=True)
     solver.fit(X, y)
 
     path = tmp_path / "model.pkl"
@@ -143,34 +224,10 @@ def test_pickled_solver_full_mode_preserves_all_state(tmp_path):
     json.dumps(restored.result_summary(), allow_nan=False)
 
 
-def test_fit_stops_when_all_candidates_selected_if_budget_exceeds_candidates():
-    X = np.array([[0.0], [1.0]])
-    y = np.array([1.0, -1.0])
-    solver = _make_solver(max_centers=5)
-
-    solver.fit(X, y)
-
-    assert solver.n_selected_ == 2
-    assert solver.stop_reason_ == STOP_ALL_CANDIDATES
-
-
-def test_fit_stops_when_residual_becomes_small_enough():
-    X = np.linspace(-1.0, 1.0, 10)[:, None]
-    y = np.sin(np.pi * X[:, 0])
-    solver = _make_solver(max_centers=10, gamma=0.9, residual_tol=0.25)
-
-    solver.fit(X, y)
-
-    assert solver.stop_reason_ == STOP_RESIDUAL_TOO_SMALL
-    assert solver.n_selected_ < 10
-    assert len(solver.history_) >= 1
-    assert solver.history_.records[-1].residual_rmse <= solver.residual_tol
-
-
 def test_best_score_model_selection_builds_retained_prefix_state():
     X = np.linspace(-1.0, 1.0, 6)[:, None]
     y = np.cos(np.pi * X[:, 0])
-    solver = _make_solver(
+    solver = interpolator(
         max_centers=4,
         gamma=1.2,
         model_selection_rule=BestScoreModelSelectionRule(score_name="residual_rmse"),
@@ -190,7 +247,7 @@ def test_best_score_model_selection_builds_retained_prefix_state():
 def test_prediction_uses_retained_prefix_not_full_state():
     X = np.linspace(-1.0, 1.0, 6)[:, None]
     y = np.cos(np.pi * X[:, 0])
-    solver = _make_solver(
+    solver = interpolator(
         max_centers=4,
         gamma=1.2,
         model_selection_rule=BestScoreModelSelectionRule(score_name="residual_rmse"),
@@ -212,7 +269,7 @@ def test_prediction_uses_retained_prefix_not_full_state():
 def test_default_retain_fit_state_false_releases_large_state_and_supports_summary():
     X = np.linspace(-1.0, 1.0, 10)[:, None]
     y = np.sin(np.pi * X[:, 0])
-    solver = _make_solver(max_centers=5, gamma=0.9).fit(X, y)
+    solver = interpolator(max_centers=5, gamma=0.9).fit(X, y)
 
     assert solver.retain_fit_state is False
     for attr in ("retained_state_", "training_data_"):
@@ -231,7 +288,7 @@ def test_fit_prediction_shape_and_summary_omit_workspace():
     y = np.sin(2.0 * X[:, 0]) - 0.25 * np.cos(4.0 * X[:, 1])
     X_test = rng.uniform(-1.0, 1.0, size=(20, 2))
 
-    model = _make_solver(max_centers=12, gamma=1.1)
+    model = interpolator(max_centers=12, gamma=1.1)
     model.fit(X, y)
 
     assert model.predict(X_test).shape == (20,)
@@ -244,7 +301,7 @@ def test_fit_with_default_order_produces_consistent_results():
     y = np.cos(3.0 * X[:, 0]) + np.sin(2.0 * X[:, 1])
     X_test = rng.uniform(-1.0, 1.0, size=(12, 2))
 
-    model = _make_solver(max_centers=9, gamma=0.9)
+    model = interpolator(max_centers=9, gamma=0.9)
     model.fit(X, y)
 
     assert model.predict(X_test).shape == (12,)

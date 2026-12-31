@@ -3,6 +3,9 @@
 import inspect
 import json
 import pickle
+import sys
+from collections import ChainMap, defaultdict
+from collections.abc import Mapping
 from types import SimpleNamespace
 
 import numpy as np
@@ -18,6 +21,283 @@ def _case(kind, X, y, **kwargs):
         return g.GreKInterpolator(kernel, rule, 3, **kwargs), (X, y)
     data = g.CollocationData((g.FunctionalConditions("v", X, y, g.ValueFunctional()),))
     return g.GreKCollocator(g.GeneralizedKernelEvaluator(kernel), rule, 3, **kwargs), (data,)
+
+
+class ScoredRule:
+    rule_name = "custom"
+
+    def __init__(self, field="score", values=(1, 2, 3), metadata=None):
+        self.field = field
+        self.values = values
+        self.metadata = metadata
+
+    def select(self, a, p, mask):
+        i = int(np.flatnonzero(~mask)[0])
+        return g.PointSelectionResult(
+            i,
+            abs_residual=a[i],
+            power=p[i],
+            rule_name=self.rule_name,
+            **{self.field: self.values[i]},
+        )
+
+    def to_dict(self):
+        return {"name": self.rule_name, "metadata": self.metadata}
+
+
+@pytest.fixture
+def overflow():
+    limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if not limit:
+        pytest.skip("This interpreter has no integer conversion limit")
+    return 10**limit
+
+
+def test_verbose_fit_with_oversized_budget(overflow, capsys):
+    model = g.GreKInterpolator(
+        g.GaussianKernel(), ScoredRule(), overflow, verbose=True, report_every=1
+    )
+    model.fit(np.eye(3), np.ones(3))
+    output = capsys.readouterr().out
+    assert "started" in output and "progress iteration=3" in output and "finished" in output
+    assert model.max_centers == overflow
+    assert model.result_summary()["config"]["max_centers"] == "int_overflow"
+
+
+def test_summary_converts_numpy_longdouble_before_and_after_reload(kind, tmp_path):
+    metadata = [
+        np.longdouble(1.25),
+        np.array(-2.5, dtype=np.longdouble),
+        np.array([0.25, np.inf, -np.inf], dtype=np.longdouble),
+    ]
+    model, args = _case(kind, np.eye(3), np.ones(3))
+    model.point_selection_rule = ScoredRule(metadata=metadata)
+    model.fit(*args)
+    path = tmp_path / "model"
+    with pytest.warns(RuntimeWarning, match="slow"):
+        model.save(path, mode="full")
+    for m in (model, type(model).load(path)):
+        summary = json.loads(json.dumps(m.result_summary(), allow_nan=False))
+        assert summary["config"]["point_selection"]["metadata"] == [
+            1.25,
+            -2.5,
+            [0.25, "inf", "-inf"],
+        ]
+
+
+def test_summary_converts_fit_snapshot_only_on_export(overflow):
+    edge = overflow - 1
+    metadata = [
+        np.array([np.inf, -np.inf]),
+        (np.array(0), np.int64(1), None),
+        edge,
+        -edge,
+        -overflow,
+    ]
+    model, args = _case("point", np.eye(3), np.ones(3), report_every=overflow)
+    model.point_selection_rule = ScoredRule(metadata=metadata)
+    model.fit(*args)
+    assert model.report_every == overflow
+    model.report_every = 1
+    metadata[0][:] = 0
+    metadata.clear()
+    config = model.result_summary()["config"]
+    assert config["report_every"] == "int_overflow"
+    config["point_selection"]["metadata"].clear()
+    summary = json.loads(json.dumps(model.result_summary(), allow_nan=False))
+    assert summary["config"]["point_selection"]["metadata"] == [
+        ["inf", "-inf"],
+        [0, 1, None],
+        edge,
+        -edge,
+        "-int_overflow",
+    ]
+
+
+@pytest.mark.parametrize("field", ["score", "log_score"])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_summary_keeps_exact_selection_and_full_history(kind, field, sign, overflow, tmp_path):
+    key = "selection_" + field
+    base = sign * (overflow + 1)
+    values = [base, base - 1, base + 1]
+    marker = "int_overflow" if sign > 0 else "-int_overflow"
+    model, args = _case(kind, np.eye(3), [1.0, -2.0, 3.0])
+    model.point_selection_rule = ScoredRule(field, values)
+    model.model_selection_rule = g.BestScoreModelSelectionRule(key)
+    model.fit(*args)
+    path = tmp_path / "model"
+    with pytest.warns(RuntimeWarning, match="slow"):
+        model.save(path, mode="full")
+    for m in (model, type(model).load(path)):
+        assert m.retained_iteration_ == 2
+        summary = json.loads(json.dumps(m.result_summary(), allow_nan=False))
+        assert [row[key] for row in summary["training_history"]] == [marker] * 3
+        assert [getattr(row, key) for row in m.history_.records] == values
+
+
+@pytest.mark.parametrize("field", ["score", "log_score"])
+def test_summary_converts_only_overflow_in_discarded_tail(field, overflow):
+    key = "selection_" + field
+    edge = overflow - 1
+    values = [-edge, edge, overflow]
+    model, args = _case("point", np.eye(3), np.ones(3))
+    model.point_selection_rule = ScoredRule(field, values)
+    model.model_selection_rule = g.BestScoreModelSelectionRule(key)
+    model.fit(*args)
+    assert model.retained_iteration_ == 1
+    rows = model.result_summary()["training_history"]
+    assert [row[key] for row in rows] == [-edge, edge, "int_overflow"]
+    assert [getattr(row, key) for row in model.history_.records] == values
+
+
+class Unprintable:
+    def __str__(self):
+        raise ValueError("no text available")
+
+
+def test_summary_substitutes_only_unsupported_fields(kind, tmp_path):
+    X = np.eye(3)
+    model, args = _case(kind, X, np.ones(3))
+    metadata = {
+        "nested": [1j, np.nan, np.longdouble("nan"), None, Unprintable(), 0],
+        "array": np.array([3, np.inf, -np.inf]),
+        "tags": {"x", "y"},
+        "path": tmp_path,
+    }
+    model.point_selection_rule = ScoredRule(metadata=metadata)
+    model.fit(*args)
+    pred = model.predict(X)
+    timing = model.predict_summary()
+    history = model.history_.records_to_dicts()
+    metadata.clear()
+    path = tmp_path / "model"
+    with pytest.warns(RuntimeWarning, match="slow"):
+        model.save(path, mode="full")
+    for m in (model, type(model).load(path)):
+        first = m.result_summary()
+        first["config"]["point_selection"]["metadata"]["nested"].clear()
+        first["training_history"].clear()
+        summary = json.loads(json.dumps(m.result_summary(), allow_nan=False))
+        extra = summary["config"]["point_selection"]["metadata"]
+        assert extra["nested"] == ["1j", "nan", "nan", None, "<Unprintable>", 0]
+        assert extra["array"] == [3, "inf", "-inf"]
+        assert sorted(extra["tags"]) == ["x", "y"]
+        assert extra["path"] == str(tmp_path)
+        assert summary["training_history"] == history
+        assert m.history_.records_to_dicts() == history
+        assert m.predict_summary() == timing
+        np.testing.assert_array_equal(m.predict(X), pred)
+
+
+@pytest.mark.parametrize("keys", [(1, "1", "1#2"), ("1#2", "1", 1)])
+def test_summary_keeps_colliding_mapping_keys(keys):
+    values = {1: "integer", "1": "text", "1#2": "reserved"}
+    model, args = _case("point", np.eye(3), np.ones(3))
+    model.point_selection_rule = ScoredRule(metadata={k: values[k] for k in keys})
+    model.fit(*args)
+    summary = json.loads(json.dumps(model.result_summary(), allow_nan=False))
+    extra = summary["config"]["point_selection"]["metadata"]
+    assert extra["1"] == "text" and extra["1#2"] == "reserved"
+    assert sorted(extra.values()) == sorted(values.values())
+
+
+class Group(str):
+    def __eq__(self, other):
+        return type(other) is Group and super().__eq__(other)
+
+    __hash__ = str.__hash__
+
+
+def test_summary_resolves_keys_by_their_json_spelling():
+    metadata = {Group("x"): 11, "x": 22, "x#2": 33, "\ud83d\ude00": 44, "\U0001f600": 55}
+    model, args = _case("point", np.eye(3), np.ones(3))
+    model.point_selection_rule = ScoredRule(metadata=metadata)
+    model.fit(*args)
+    summary = json.loads(json.dumps(model.result_summary(), allow_nan=False))
+    extra = summary["config"]["point_selection"]["metadata"]
+    assert extra["x"] == 22 and extra["x#2"] == 33 and extra["\U0001f600"] == 55
+    assert sorted(extra.values()) == [11, 22, 33, 44, 55]
+
+
+@pytest.mark.parametrize("lookup_first", [False, True])
+def test_summary_isolates_mapping_reads(lookup_first):
+    # Looking up a missing key through ChainMap populates the defaultdict.
+    overrides = defaultdict(int)
+    metadata = {"overrides": overrides, "merged": ChainMap(overrides, {"x": 42})}
+    if lookup_first:
+        metadata = dict(reversed(metadata.items()))
+    model, args = _case("point", np.eye(3), np.ones(3))
+    model.point_selection_rule = ScoredRule(metadata=metadata)
+    model.fit(*args)
+    for _ in range(2):
+        extra = model.result_summary()["config"]["point_selection"]["metadata"]
+        assert extra == {"overrides": {}, "merged": {"x": 0}}
+
+
+def test_summary_isolates_reads_through_parent_references():
+    class Measured(Mapping):
+        def __init__(self, parent):
+            self.parent = parent
+
+        def __getitem__(self, key):
+            self.parent["reads"] += 1
+            return 12 if key == "a" else self.parent
+
+        def __iter__(self):
+            return iter(("a", "parent"))
+
+        def __len__(self):
+            return 2
+
+    metadata = {"reads": 0}
+    metadata["table"] = Measured(metadata)
+    model, args = _case("point", np.eye(3), np.ones(3))
+    model.point_selection_rule = ScoredRule(metadata=metadata)
+    model.fit(*args)
+    for _ in range(2):
+        extra = model.result_summary()["config"]["point_selection"]["metadata"]
+        assert extra == {"reads": 0, "table": {"a": 12, "parent": "<dict>"}}
+
+
+def test_summary_formats_custom_values_on_a_copy():
+    class Label:
+        def __init__(self):
+            self.calls = 0
+
+        def __str__(self):
+            self.calls += 1
+            return f"call {self.calls}"
+
+    model, args = _case("point", np.eye(3), np.ones(3))
+    model.point_selection_rule = ScoredRule(metadata=Label())
+    model.fit(*args)
+    for _ in range(2):
+        assert model.result_summary()["config"]["point_selection"]["metadata"] == "call 1"
+
+
+def test_summary_distinguishes_shared_values_from_cycles():
+    shared = [7]
+    cyclic = [shared]
+    cyclic.append(cyclic)
+    model, args = _case("point", np.eye(3), np.ones(3))
+    model.point_selection_rule = ScoredRule(metadata=[shared, cyclic, shared])
+    model.fit(*args)
+    extra = model.result_summary()["config"]["point_selection"]["metadata"]
+    assert extra == [[7], [[7], "<list>"], [7]]
+
+
+def test_missing_fit_metadata_still_prevents_publication(kind):
+    class MissingMetadata(ScoredRule):
+        def to_dict(self):
+            raise RuntimeError("configuration unavailable")
+
+    model, args = _case(kind, np.eye(3), np.ones(3))
+    model.point_selection_rule = MissingMetadata()
+    with pytest.raises(RuntimeError, match="configuration unavailable"):
+        model.fit(*args)
+    assert not model.is_fitted_ and not hasattr(model, "history_")
+    model.point_selection_rule = ScoredRule()
+    assert model.fit(*args) is model
 
 
 @pytest.fixture(params=["point", "collocation"])
@@ -68,15 +348,85 @@ def test_save_and_load_capabilities(kind, mode, retain, tmp_path):
     else:
         with pytest.raises(RuntimeError, match="full"):
             loaded.result_summary()
+        with pytest.warns(RuntimeWarning, match="slow"):
+            model.save(p, mode="full")
+        original = p.read_bytes()
         with pytest.raises(RuntimeError, match="compact"):
             loaded.save(p, mode="full")
-    if not retain or mode == "default":
-        with pytest.raises(RuntimeError, match="full" if retain else "retain_fit_state"):
-            loaded.get_newton_expansion()
+        assert p.read_bytes() == original
+        assert type(model).load(p).result_summary() == model.result_summary()
+    for m in (model, loaded):
+        if retain and (m is model or mode == "full"):
+            m.verify_iteration(0)
+            continue
+        reason = "full" if retain else "retain_fit_state"
+        with pytest.raises(RuntimeError, match=reason):
+            _ = m.retained_state_
+        with pytest.raises(RuntimeError, match=reason):
+            m.get_newton_expansion()
+        with pytest.raises(RuntimeError, match=reason):
+            m.verify_iteration(0)
+        np.testing.assert_array_equal(m.predict(X), pred)
+        np.testing.assert_array_equal(m.kernel_expansion_.eval(X), pred)
     with pytest.raises(RuntimeError):
         pickle.loads(pickle.dumps(model)).result_summary()
     with pytest.raises(ValueError):
         model.save(p, mode="invalid")
+
+
+def test_compact_state_diagnostic_tracks_fit_time_choice(kind):
+    for retain in (True, False):
+        model, args = _case(kind, *samples(), retain_fit_state=retain)
+        model.fit(*args)
+        for _ in range(2):
+            model.retain_fit_state = not retain
+            model = pickle.loads(pickle.dumps(model))
+            with pytest.raises(RuntimeError, match="compact" if retain else "retain_fit_state"):
+                model.get_newton_expansion()
+
+
+def test_custom_score_type_is_checked_before_history_conversion(kind):
+    class InvalidScore(g.BetaGreedyPointSelectionRule):
+        def select(self, abs_residual, power, selected_mask):
+            return g.PointSelectionResult(
+                0, abs_residual=abs_residual[0], power=power[0], rule_name="invalid",
+                **self.invalid_fields,
+            )
+
+    for key, bad in (("score", "1"), ("score", False), ("score", np.complex128(1+2j)),
+                     ("log_score", "-inf")):
+        model, args = _case(kind, [[0.0]], [1.0])
+        model.point_selection_rule = InvalidScore(1.0)
+        model.point_selection_rule.invalid_fields = {key: bad}
+        model.model_selection_rule = g.BestScoreModelSelectionRule("selection_" + key)
+        with pytest.raises(ValueError, match="real number"):
+            model.fit(*args)
+        assert not model.is_fitted_ and not hasattr(model, "history_")
+
+
+def test_invalid_kernel_result_rejected_before_default_product():
+    from ..kernels import FeatureKernel
+
+    class Broken(FeatureKernel):
+        def eval(self, X, Y):
+            block = super().eval(X, Y)
+            if len(X) == 3:
+                return block.astype(bool)
+            if len(X) == 2:
+                return block[:, None, :]
+            return block
+
+    model = g.GreKInterpolator(
+        Broken(), g.BetaGreedyPointSelectionRule(1.0), 1, retain_fit_state=True
+    ).fit([[1.0]], [1.0])
+    model.predict([[1.0]])
+    previous = model.predict_summary()
+    for n in (2, 3):
+        points = np.arange(n)[:, None]
+        for query in (model.predict, model.get_newton_expansion().eval):
+            with pytest.raises(ValueError, match="shape|real"):
+                query(points)
+        assert model.predict_summary() == previous
 
 
 def test_failed_fit_retry_readonly_and_last_successful_prediction(kind, monkeypatch):
@@ -153,7 +503,13 @@ def test_preselection_without_new_steps_and_default_zero_scores(kind):
     assert solver.n_selected_ == solver.n_selected_full_ == 2
     assert summary["initial_model"] == summary["terminal_model"]
     assert summary["initial_model"]["quality"] == summary["model"]["quality"]
-    assert summary["model"]["meets_tolerance"] is True
+    assert summary["stop_reason"] == "accuracy_reached"
+    assert summary["config"]["residual_max_tol"] == 100.0
+    measured = abs(y - solver.predict(X).ravel()).max()
+    assert measured <= 100.0
+    for name in ("initial_model", "terminal_model", "model"):
+        assert "meets_tolerance" not in summary[name]
+        assert summary[name]["quality"]["residual_max"] == pytest.approx(measured, abs=1e-14)
     np.testing.assert_allclose(solver.predict(X[[0, 3]]), y[[0, 3]], rtol=0.0, atol=2e-15)
     zero, args = _case(
         kind,
@@ -194,12 +550,12 @@ def test_duplicate_rows_are_preserved_and_preselection_is_by_index(kind, targets
 @pytest.mark.parametrize(
     "option",
     [
-        dict(power_max_tol=-1.0),
-        dict(residual_tol=np.inf),
-        dict(residual_max_tol=np.nan),
-        dict(stopping_mode="both"),
-        dict(stopping_mode=None),
-        dict(retain_fit_state=1),
+        {"power_max_tol": -1.0},
+        {"residual_tol": np.inf},
+        {"residual_max_tol": np.nan},
+        {"stopping_mode": "both"},
+        {"stopping_mode": None},
+        {"retain_fit_state": 1},
     ],
 )
 def test_stop_and_retention_validation(kind, option):
@@ -231,12 +587,6 @@ def test_compact_repr_and_point_storage():
     assert np.shares_memory(
         restored._selected_kernel_coefficients, restored.kernel_expansion_.coefficients
     )
-
-
-@pytest.mark.parametrize("x,y,n", [([[1.0]], [2j], 1), ([[np.nan]], [2.0], 1), ([[1.0]], [2.0], 2)])
-def test_training_data_cannot_bypass_validation(x, y, n):
-    with pytest.raises((ValueError, TypeError)):
-        g.TrainingData(x, y, n)
 
 
 def test_public_headers_do_not_change_retained_geometry_or_coefficients(kind):
@@ -275,54 +625,8 @@ def test_diagnostics_drop_per_site_arrays_after_fit():
     ).fit(data)
     terms = m.result_summary()["data"]["conditions"][0]["functional"]["terms"]
     assert terms[0]["coefficient"] == -1.0
-    assert terms[1]["coefficient"] == dict(type="pointwise", count=len(X), min=0.0, max=1.0)
+    assert terms[1]["coefficient"] == {"type": "pointwise", "count": len(X), "min": 0.0, "max": 1.0}
     assert m._collocation_data is None
-
-
-@pytest.mark.parametrize("which", ["reaction", "alpha", "beta"])
-@pytest.mark.parametrize("zero", [[0.0], lambda x: np.zeros(len(x)), lambda x: 0.0])
-def test_equal_bound_parameters_cannot_bypass_duplicate_detection(which, zero):
-    def functional(value):
-        if which == "reaction":
-            return g.second_order_elliptic_functional(1.0, value)
-        return g.robin_functional([[1.0]], **{which: value})
-
-    groups = tuple(
-        g.FunctionalConditions(str(i), [[0.25]], [float(i)], functional(value))
-        for i, value in enumerate((0.0, zero))
-    )
-    s = g.GreKCollocator(
-        g.GeneralizedKernelEvaluator(g.GaussianKernel()), g.BetaGreedyPointSelectionRule(1.0), 1
-    )
-    data = g.CollocationData(groups)
-    with pytest.raises(ValueError, match="Duplicate"):
-        data.validate_unique()
-    with pytest.raises(ValueError, match="Conflicting"):
-        data.deduplicate()
-    s.fit(data)
-    assert s.n_selected_ == 1
-
-
-def test_durations_cannot_stand_in_for_numbers():
-    dt = np.timedelta64(3, "ns")
-    with pytest.raises(ValueError):
-        g.CollocationCondition(dt, "x", 0, [1.0], 0.0, g.ValueFunctional())
-    with pytest.raises(ValueError):
-        g.FunctionalTerm(dt, g.ValueFunctional())
-
-
-def test_large_gram_condition_number_has_representable_ratio():
-    X = np.sqrt(1.4e308) * np.array([[1.0, 0.0], [0.5, np.sqrt(0.75)]])
-    solver = g.GreKInterpolator(
-        g.PolynomialKernel(degree=1, offset=0.0),
-        g.BetaGreedyPointSelectionRule(1.0),
-        2,
-        g.KeepLastModelSelectionRule(),
-    )
-    with np.errstate(over="raise"):
-        solver.fit(X, [1.0, -0.25])
-        # G = scale * [[1,.5],[.5,1]], so kappa = 1.5/.5
-        assert solver.estimate_cond() == pytest.approx(3.0, abs=0.0, rel=5e-15)
 
 
 @pytest.mark.parametrize("keep_first", [False, True])

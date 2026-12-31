@@ -13,7 +13,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from ..utils.validation import _is_integer
+from ..utils.validation import _is_integer, _is_real_scalar
 
 
 class BaseModelSelectionRule(ABC):
@@ -39,16 +39,19 @@ class ModelSelectionResult:
     retained_iteration: int
     retained_n_centers: int
     score_name: str
-    score_value: float
+    score_value: int | float
     rule_name: str
 
     def to_dict(self) -> dict[str, Any]:
-        score_value = float(self.score_value)
+        value = self.score_value
+        score_value = int(value) if _is_integer(value) else float(value)
+        if isinstance(score_value, float) and not math.isfinite(score_value):
+            score_value = None
         return {
             "retained_iteration": int(self.retained_iteration),
             "retained_n_centers": int(self.retained_n_centers),
             "score_name": str(self.score_name),
-            "score_value": score_value if np.isfinite(score_value) else None,
+            "score_value": score_value,
             "rule_name": str(self.rule_name),
         }
 
@@ -118,17 +121,14 @@ class BestScoreModelSelectionRule(BaseModelSelectionRule):
                     f"history record at index {i} is missing score '{self.score_name}'."
                 )
             value = record[self.score_name]
-            if not (
-                type(value) is float
-                or _is_integer(value)
-                or isinstance(value, (float, np.floating))
-            ):
+            if not _is_real_scalar(value):
                 raise ValueError(
                     f"score '{self.score_name}' at record index {i} must be a real number."
                 )
-            score = float(value)
+            # Python compares int and float without rounding the integer first.
+            score = int(value) if _is_integer(value) else float(value)
             log_zero = self.score_name == "selection_log_score" and score == -np.inf
-            if not log_zero and not math.isfinite(score):
+            if isinstance(score, float) and not log_zero and not math.isfinite(score):
                 raise ValueError(
                     f"score '{self.score_name}' at record index {i} must be finite; got {score!r}."
                 )

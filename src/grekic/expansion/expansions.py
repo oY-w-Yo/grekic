@@ -13,8 +13,7 @@ from ..kernel.functionals import (
     ValueFunctional,
 )
 from ..kernel.generalized_kernel import GeneralizedKernelEvaluator
-from ..kernel.kernels import _BUILTIN_RADIAL, Kernel
-from ..utils.distances import _check_metric
+from ..kernel.kernels import Kernel, _product_rows
 from ..utils.validation import (
     _ArrayView,
     _as_1d_finite_array,
@@ -71,26 +70,32 @@ class _Representers:
     def __len__(self):
         return len(self.centers) if self.centers is not None else self.observations.n_conditions
 
-    def query(self, functional, X, coefficients=None):
+    def _query_points(self, functional, X):
         if not isinstance(functional, LinearFunctional):
             raise TypeError("functional must be a LinearFunctional.")
         x = _as_valid_finite_point_matrix(X, name="X")
         dim = self.centers.shape[1] if self.centers is not None else self.observations.dim
         if x.shape[1] != dim:
             raise ValueError(f"Query dimension must match the model dimension {dim}.")
+        return x
+
+    def query(self, functional, X, coefficients=None):
+        x = self._query_points(functional, X)
+        if not len(x) and type(functional) is ValueFunctional:
+            return np.empty((0, len(self)) if coefficients is None else (0,))
         if self.centers is not None and type(functional) is ValueFunctional:
             kernel = self.backend
             if coefficients is None:
                 return _checked_result(kernel.eval(x, self.centers), (len(x), len(self)))
-            if type(kernel) in _BUILTIN_RADIAL:
-                _check_metric(kernel.distance_metric)
-                values = kernel._product(x, self.centers, coefficients)
-            else:
-                values = np.asarray(kernel.eval_prod(x, self.centers, coefficients))
-                if values.shape == (len(x), 1):
-                    values = values[:, 0]
+            values = kernel.eval_prod(x, self.centers, coefficients)
+            if np.shape(values) == (len(x), 1):
+                return _checked_result(values, (len(x), 1), "Kernel product")[:, 0]
             return _checked_result(values, (len(x),), "Kernel product")
         rows = Observations((ObservationGroup(functional, x),))
+        return self._query_rows(rows, coefficients)
+
+    def _query_rows(self, rows, coefficients=None):
+        """Evaluate previously bound rows without invoking functional.bind again."""
         evaluator = self.backend
         columns = self.observations
         if columns is None:
@@ -100,9 +105,9 @@ class _Representers:
             matrix = evaluator.assemble_matrix(rows, columns)
             if type(evaluator) is GeneralizedKernelEvaluator:
                 return matrix
-            return _checked_result(matrix, (len(x), len(self)), "Generalized kernel")
+            return _checked_result(matrix, (rows.n_conditions, len(self)), "Generalized kernel")
         values = evaluator.eval_prod(rows, columns, coefficients)
-        return _checked_result(values, (len(x),), "Generalized kernel product")
+        return _checked_result(values, (rows.n_conditions,), "Generalized kernel product")
 
     def gram(self):
         if self.centers is not None:
@@ -149,13 +154,20 @@ class KernelExpansion:
         """Apply the functional on the query side."""
         return self._terms.query(functional, X, self.coefficients)
 
+    def _evaluate_bound(self, rows):
+        return self._terms._query_rows(rows, self.coefficients)
+
     def __reduce__(self):
         return type(self), (self._terms, self.coefficients)
 
 
 @dataclass(frozen=True, eq=False)
 class NewtonBasis:
-    """Orthonormalize representers in the caller's order, without pivoting."""
+    """Orthonormalize representers in the caller's order, without pivoting.
+
+    Standalone construction requires linearly independent representers.
+    The caller ensures independence. Factorization checks numerical success.
+    """
 
     _terms: _Representers
     _lower: np.ndarray
@@ -174,8 +186,9 @@ class NewtonBasis:
 
     @classmethod
     def _factor(cls, terms):
+        gram = terms.gram()
         try:
-            lower = np.linalg.cholesky(terms.gram())
+            lower = np.linalg.cholesky(gram)
         except np.linalg.LinAlgError as exc:
             raise ValueError("Newton basis requires a positive definite Gram matrix.") from exc
         return cls(terms, lower, np.ones(len(terms)))
@@ -193,7 +206,10 @@ class NewtonBasis:
 
     def evaluate(self, functional, X):
         """Solve U L.T = Q D^-1 for the columns of the query matrix."""
-        u = self._terms.query(functional, X) / self._scales
+        return self._solve(self._terms.query(functional, X))
+
+    def _solve(self, matrix):
+        u = matrix / self._scales
         for j, row in enumerate(self._lower):
             u[:, j] = (u[:, j] - u[:, :j] @ row[:j]) / row[j]
         return _checked_result(u, (len(u), len(self._terms)), "Newton basis")
@@ -220,7 +236,31 @@ class NewtonExpansion:
         return self.evaluate(ValueFunctional(), X)
 
     def evaluate(self, functional, X):
-        matrix = self.basis.evaluate(functional, X)
+        terms = self.basis._terms
+        x = terms._query_points(functional, X)
+        if type(functional) is ValueFunctional:
+            # Keep the direct point path, including kernels without a registry.
+            return self._product(len(x), lambda part: terms.query(functional, x[part]))
+        return self._evaluate_bound(Observations((ObservationGroup(functional, x),)))
+
+    def _evaluate_bound(self, rows):
+        def block(part):
+            subset = rows
+            if part.start or part.stop < rows.n_conditions:
+                subset = rows.restrict(np.arange(part.start, part.stop))
+            return self.basis._terms._query_rows(subset)
+
+        return self._product(rows.n_conditions, block)
+
+    def _product(self, n, block):
+        size = _product_rows(len(self.coefficients))
+        result = np.empty(n)
+        for start in range(0, n, size):
+            part = slice(start, min(start + size, n))
+            result[part] = self._combine(self.basis._solve(block(part)))
+        return result
+
+    def _combine(self, matrix):
         return _checked_result(matrix @ self.coefficients, (len(matrix),), "Newton expansion")
 
     def __reduce__(self):

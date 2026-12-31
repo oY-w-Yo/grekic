@@ -1,2 +1,2 @@
-include grekic_usage_note.md
+include docs/USAGE.md
 recursive-include tests *.py *.json *.md

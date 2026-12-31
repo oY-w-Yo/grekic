@@ -13,6 +13,7 @@ from ..kernel.functionals import (
     LinearFunctional,
     ObservationGroup,
     Observations,
+    _bind_on_points,
 )
 from ..utils.duplicates import DuplicateGroup, _report, _row_maps
 from ..utils.validation import (
@@ -23,6 +24,14 @@ from ..utils.validation import (
     _is_integer,
     validate_index_range,
 )
+
+
+def _from_bound(cls, **fields):
+    """Selection and unpickling both start with validated, bound parameters."""
+    instance = object.__new__(cls)
+    instance.__dict__.update(fields)
+    instance._initialize(already_bound=True)
+    return instance
 
 
 def _comparison_terms(f: LinearCombinationFunctional):
@@ -74,9 +83,13 @@ class FunctionalConditions:
     observation_group: ObservationGroup = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        self._initialize(already_bound=False)
+
+    def _initialize(self, *, already_bound):
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("name must be a non-empty string.")
-        group = ObservationGroup(self.functional, self.collocation_points)
+        construct = ObservationGroup._from_bound if already_bound else ObservationGroup
+        group = construct(self.functional, self.collocation_points)
         collocation_points = group.collocation_points
         targets = _as_1d_finite_array(self.targets, name="targets")
         if len(collocation_points) == 0:
@@ -99,7 +112,7 @@ class FunctionalConditions:
     def __setstate__(self, state):
         # Rebuild the bound group from the four fields in legacy pickles.
         self.__dict__.update(state)
-        FunctionalConditions.__post_init__(self)
+        self._initialize(already_bound=True)
 
     @property
     def n_conditions(self) -> int:
@@ -134,6 +147,9 @@ class CollocationCondition:
     functional: LinearFunctional
 
     def __post_init__(self) -> None:
+        self._initialize(already_bound=False)
+
+    def _initialize(self, *, already_bound):
         if not _is_nonnegative_index(self.global_index):
             raise ValueError("global_index must be a nonnegative integer.")
         if not _is_nonnegative_index(self.local_index):
@@ -155,11 +171,14 @@ class CollocationCondition:
         object.__setattr__(self, "group_name", self.group_name.strip())
         object.__setattr__(self, "point", _immutable_copy(point))
         object.__setattr__(self, "target", float(target))
-        object.__setattr__(self, "functional", self.functional.bind(self.point[None, :]))
+        functional = _bind_on_points(
+            self.functional, self.point[None, :], already_bound=already_bound
+        )
+        object.__setattr__(self, "functional", functional)
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        CollocationCondition.__post_init__(self)
+        self._initialize(already_bound=True)
 
     @property
     def dim(self) -> int:
@@ -261,11 +280,12 @@ class CollocationData:
                 groups.append(group)
             elif len(local):
                 groups.append(
-                    FunctionalConditions(
-                        group.name,
-                        group.collocation_points[local],
-                        group.targets[local],
-                        group.functional.restrict(local),
+                    _from_bound(
+                        FunctionalConditions,
+                        name=group.name,
+                        collocation_points=group.collocation_points[local],
+                        targets=group.targets[local],
+                        functional=group.functional.restrict(local),
                     )
                 )
             offset, start = end, stop
@@ -307,7 +327,8 @@ class CollocationData:
             if index < next_offset:
                 local_index = index - offset
                 functional = item.functional.restrict(np.array([local_index], dtype=int))
-                return CollocationCondition(
+                return _from_bound(
+                    CollocationCondition,
                     global_index=index,
                     group_name=item.name,
                     local_index=local_index,

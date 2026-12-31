@@ -1,4 +1,4 @@
-"""Shared distance and validation utilities."""
+"""Shared distance, validation and JSON utilities."""
 
 from .distances import pairwise_distance, pairwise_euclidean_distance
 from .validation import (

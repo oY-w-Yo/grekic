@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pytest
 
-import grekic
+import grekic as g
 from grekic import GaussianKernel, point_selection_rule_from_config
 from grekic.collocation import (
     CollocationData,
@@ -12,42 +12,108 @@ from grekic.collocation import (
     GreKCollocator,
     LaplacianFunctional,
     ValueFunctional,
+    robin_functional,
+    second_order_elliptic_functional,
 )
 from grekic.greedy import KeepLastModelSelectionRule
 
+from ..factories import value_collocator, value_conditions
 
-def _data():
-    X = np.array([[-1.0], [-0.25], [0.4], [1.0]])
-    y = np.array([0.2, 1.1, -0.3, 0.7])
-    return CollocationData(
-        conditions=(
+
+def _fitted_elliptic():
+
+    X_int = np.array([[0.25, 0.25], [0.5, 0.5], [0.75, 0.75]])
+    X_bc = np.array([[0.0, 0.5], [1.0, 0.5]])
+    normals = np.array([[-1.0, 0.0], [1.0, 0.0]])
+    data = CollocationData(
+        (
             FunctionalConditions(
-                name="values",
-                collocation_points=X,
-                targets=y,
-                functional=ValueFunctional(),
+                "interior",
+                X_int,
+                np.array([1.0, 2.0, 1.5]),
+                second_order_elliptic_functional(1.0, 0.5),
+            ),
+            FunctionalConditions(
+                "robin",
+                X_bc,
+                np.array([0.2, -0.3]),
+                robin_functional(normals, alpha=1.0, beta=0.5),
             ),
         )
     )
+    solver = GreKCollocator(
+        generalized_kernel_evaluator=GeneralizedKernelEvaluator(GaussianKernel(gamma=1.0)),
+        point_selection_rule=point_selection_rule_from_config("f_greedy"),
+        max_terms=data.n_conditions,
+        model_selection_rule=KeepLastModelSelectionRule(),
+        normalize_conditions=True,
+        retain_fit_state=True,
+    ).fit(data)
+
+    X_query = np.array([[0.3, 0.4], [0.6, 0.7]])
+    pred_ref = solver.predict(X_query)
+    return data, solver, X_query, pred_ref
 
 
-def _collocator(**kwargs):
-    options = {
-        "generalized_kernel_evaluator": GeneralizedKernelEvaluator(GaussianKernel(gamma=0.9)),
-        "point_selection_rule": point_selection_rule_from_config("f_greedy"),
-        "max_terms": 3,
-    }
-    options.update(kwargs)
-    return GreKCollocator(**options)
+def test_collocation_prediction_summary():
+    _, solver, _, _ = _fitted_elliptic()
+    p_sum = solver.predict_summary()
+    assert p_sum["n_points"] == 2
+    assert p_sum["n_selected_conditions"] == solver.n_selected_
+    assert p_sum["predict_wall_time_sec"] >= 0.0
+    json.dumps(p_sum, allow_nan=False)
 
 
-def test_collocator_is_exported_from_package_root():
-    assert grekic.GreKCollocator is GreKCollocator
+def test_collocator_pickle_modes(tmp_path):
+    import pickle
+
+    data, solver, X_query, pred_ref = _fitted_elliptic()
+    op = second_order_elliptic_functional(1.0, 0.5)
+    op_ref = solver.evaluate(op, X_query)
+
+    # Default pickle: compact evaluation-only state
+    restored_default = pickle.loads(pickle.dumps(solver))
+    assert not hasattr(restored_default, "_retained_state")
+    assert not hasattr(restored_default, "_collocation_data")
+    assert not hasattr(restored_default, "history_")
+    np.testing.assert_allclose(restored_default.predict(X_query), pred_ref, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(
+        restored_default.evaluate(op, X_query), op_ref, rtol=1e-14, atol=1e-14
+    )
+
+    # Full pickle: preserves retained_state_, collocation_data_, history_
+    path = tmp_path / "model.pkl"
+    with pytest.warns(RuntimeWarning, match="slow"):
+        solver.save(path, mode="full")
+    restored_full = type(solver).load(path)
+    assert not hasattr(pickle.loads(pickle.dumps(solver)), "history_")
+
+    assert restored_full.collocation_data_.n_conditions == data.n_conditions
+    assert restored_full.retained_state_.basis_values.shape[1] == restored_full.n_selected_
+    json.dumps(restored_full.result_summary(), allow_nan=False)
+    np.testing.assert_allclose(restored_full.predict(X_query), pred_ref, rtol=1e-14, atol=1e-14)
+
+
+def test_changed_normalization_modes_fail_before_publication():
+    data = g.CollocationData((g.FunctionalConditions("v", [[0.0]], [3.0], g.ValueFunctional()),))
+    model = g.GreKCollocator(
+        g.GeneralizedKernelEvaluator(g.GaussianKernel()),
+        g.BetaGreedyPointSelectionRule(1.0),
+        1,
+        normalize_conditions=True,
+    )
+    model.normalize_selection_only = True
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        model.fit(data)
+    assert not model.is_fitted_
+    model.normalize_conditions = False
+    model.fit(data)
+    np.testing.assert_allclose(model.predict([[0.0]]), [3.0])
 
 
 def test_fit_returns_self_and_exposes_canonical_selected_model():
-    data = _data()
-    collocator = _collocator()
+    data = value_conditions()
+    collocator = value_collocator()
 
     returned = collocator.fit(data)
 
@@ -59,14 +125,14 @@ def test_fit_returns_self_and_exposes_canonical_selected_model():
 
 
 def test_unretained_collocation_state_is_unavailable():
-    collocator = _collocator().fit(_data())
+    collocator = value_collocator().fit(value_conditions())
     for attr in ("collocation_data_", "retained_state_", "condition_scales_"):
         with pytest.raises(RuntimeError, match="requires retain_fit_state=True"):
             getattr(collocator, attr)
 
 
 def test_selected_result_arrays_are_returned_as_copies():
-    collocator = _collocator().fit(_data())
+    collocator = value_collocator().fit(value_conditions())
 
     indices = collocator.selected_condition_indices_
     coefficients = collocator.selected_representer_coefficients_
@@ -98,12 +164,12 @@ def test_selected_result_arrays_are_returned_as_copies():
 )
 def test_fitted_result_access_is_rejected_before_fit(operation):
     with pytest.raises(RuntimeError, match="before fit"):
-        operation(_collocator())
+        operation(value_collocator())
 
 
 def test_condition_normalization_flag_must_be_bool():
     with pytest.raises(TypeError, match="normalize_conditions must be a bool"):
-        _collocator(normalize_conditions=1)
+        value_collocator(normalize_conditions=1)
 
 
 def test_result_summary_reports_group_selection_and_normalization():

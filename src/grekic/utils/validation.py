@@ -12,6 +12,7 @@ Internal helpers (``_``-prefixed) are used within this package only.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from math import isfinite
 
 import numpy as np
@@ -61,7 +62,7 @@ class _ArrayView:
 
 def _contains_boolean(values):
     """Catch booleans before a heterogeneous Python sequence promotes to float."""
-    if isinstance(values, (tuple, list)):
+    if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
         return any(_contains_boolean(v) for v in values)
     return isinstance(values, (bool, np.bool_)) or (
         isinstance(values, np.ndarray) and values.dtype.kind == "b"
@@ -117,6 +118,15 @@ def _as_1d_bool_array(values, *, name: str) -> np.ndarray:
 
 def _as_1d_integer_array(values, *, name: str) -> np.ndarray:
     """Return ``values`` as a one-dimensional integer array."""
+    # A mix of uint64 and Python integers can promote to float64. Validate
+    # before coercion, while both the types and exact indices are available.
+    if isinstance(values, Sequence) and not isinstance(values, (str, bytes)) and len(values):
+        if not all(_is_integer(v) for v in values):
+            raise ValueError(f"{name} must be a one-dimensional integer array.")
+        try:
+            return np.asarray(values, dtype=int)
+        except OverflowError as exc:
+            raise IndexError(f"{name} must fit in a signed index.") from exc
     arr = np.asarray(values)
     if arr.ndim != 1:
         raise ValueError(f"{name} must be a one-dimensional array; got shape {arr.shape}.")
@@ -139,9 +149,13 @@ def _is_integer(value):
     )
 
 
+def _is_real_scalar(value):
+    return isinstance(value, (float, np.floating)) or _is_integer(value)
+
+
 def validate_nonnegative_float(value: float, *, name: str) -> float:
     """Return ``value`` as a finite float greater than or equal to zero."""
-    if not (isinstance(value, (float, np.floating)) or _is_integer(value)):
+    if not _is_real_scalar(value):
         raise ValueError(f"{name} must be a real number; got {value!r}.")
     value = float(value)
     if not isfinite(value):
@@ -149,6 +163,15 @@ def validate_nonnegative_float(value: float, *, name: str) -> float:
     if value < 0.0:
         raise ValueError(f"{name} must be non-negative; got {value!r}.")
     return value
+
+
+def _divide_by_scales(values, scales, *, name):
+    """Divide by validated positive scales. Small nonzero subnormals are valid."""
+    with np.errstate(over="ignore", under="ignore"):
+        result = values / scales
+    if not np.isfinite(result).all() or np.any((result == 0) & (values != 0)):
+        raise FloatingPointError(f"{name} outside the nonzero float64 range during scaling.")
+    return result
 
 
 def validate_index_range(index: int, *, lo: int, hi: int, name: str) -> int:
@@ -174,18 +197,16 @@ def validate_positive_int(value: int, *, name: str) -> int:
     return value
 
 
-def _real_result(value, shape, name="Kernel"):
+def _checked_result(value, shape, name="Kernel"):
     """Check a numerical result before slicing or broadcasting can hide invalid axes."""
     result = np.asarray(value)
     if result.shape != shape:
         raise ValueError(f"{name} returned shape {result.shape}, expected {shape}.")
-    if result.dtype.kind not in "iuf":
+    if result.dtype.kind not in "iuf" or (
+        type(value) is not np.ndarray and _contains_boolean(value)
+    ):
         raise ValueError(f"{name} must return real numbers.")
-    return result.astype(float, copy=False)
-
-
-def _checked_result(value, shape, name="Kernel"):
-    result = _real_result(value, shape, name)
+    result = result.astype(float, copy=False)
     if not np.isfinite(result).all():
         raise ValueError(f"{name} returned non-finite values.")
     return result

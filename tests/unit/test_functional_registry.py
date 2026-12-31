@@ -1,3 +1,6 @@
+import pickle
+import warnings
+
 import numpy as np
 import pytest
 
@@ -5,11 +8,28 @@ from grekic import (
     DirectionalDerivativeFunctional,
     FunctionalPairRegistry,
     GaussianKernel,
+    GeneralizedKernelEvaluator,
     LaplacianFunctional,
     LinearFunctional,
     ValueFunctional,
     create_default_functional_pair_registry,
 )
+
+
+def test_warn_at_registration():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        create_default_functional_pair_registry()
+        reg = FunctionalPairRegistry()
+        with pytest.warns(UserWarning) as record:
+            reg.register(ValueFunctional, ValueFunctional, lambda k, a, x, b, y: k.eval(x, y))
+        assert len(record) == 1
+        assert "responsible for consistency" in str(record[0].message)
+        assert "another equivalent pair" not in str(record[0].message)
+        e = GeneralizedKernelEvaluator(GaussianKernel(), reg.copy())
+        np.testing.assert_array_equal(
+            e.evaluate(ValueFunctional(), [[0.0]], ValueFunctional(), [[0.0]]), [[1.0]]
+        )
 
 
 class CustomFunctional(LinearFunctional):
@@ -158,6 +178,34 @@ def test_copy_is_independently_extensible():
 
     assert copied.supports(CustomFunctional(), ValueFunctional())
     assert not original.supports(CustomFunctional(), ValueFunctional())
+
+
+def test_registry_origin_survives_copy_extension_and_pickle():
+    factory = create_default_functional_pair_registry()
+    manual = FunctionalPairRegistry()
+    for key, formula in factory._evaluators.items():
+        with pytest.warns(UserWarning):
+            manual.register(*key, formula, diagonal_evaluator=factory._diagonal_evaluators.get(key))
+    for source, expected in ((factory, True), (manual, False)):
+        assert source._native_defaults is expected
+        copied = source.copy()
+        copied.register(
+            CustomFunctional, ValueFunctional, source.resolve(ValueFunctional(), ValueFunctional())
+        )
+        assert copied._native_defaults is expected
+        restored = pickle.loads(pickle.dumps(copied))
+        assert restored._native_defaults is expected
+        assert restored.supports(CustomFunctional(), ValueFunctional())
+        assert not source.supports(CustomFunctional(), ValueFunctional())
+
+
+def test_legacy_registry_without_origin_is_explicit():
+    registry = create_default_functional_pair_registry()
+    del registry._native_defaults
+    restored = pickle.loads(pickle.dumps(registry))
+    assert restored._native_defaults is False
+    assert restored.copy()._native_defaults is False
+    assert restored.supports(ValueFunctional(), ValueFunctional())
 
 
 def test_default_value_diagonal_uses_kernel_diagonal():

@@ -1,5 +1,7 @@
 import math
+from dataclasses import FrozenInstanceError
 
+import numpy as np
 import pytest
 
 from grekic.greedy import (
@@ -8,6 +10,30 @@ from grekic.greedy import (
     ModelSelectionResult,
     model_selection_rule_from_config,
 )
+
+
+def test_finite_equal_log_scores_keep_the_first_record():
+    rows = [{"iteration": i, "n_selected": i, "selection_log_score": -800.0} for i in [1, 2]]
+    assert BestScoreModelSelectionRule("selection_log_score").select(rows).retained_iteration == 1
+
+
+def test_log_zero_is_legal_only_for_log_score_and_does_not_skip_validation():
+    rule = BestScoreModelSelectionRule("selection_log_score")
+    rows = [
+        {"iteration": i, "n_selected": i, "selection_log_score": s}
+        for i, s in enumerate([-920.0, -np.inf, -np.inf], 1)
+    ]
+    result = rule.select(rows)
+    assert result.retained_iteration == result.retained_n_centers == 2
+    assert result.score_value == -np.inf
+    for bad in (None, np.nan, np.inf, "-inf"):
+        rows[-1]["selection_log_score"] = bad
+        with pytest.raises(ValueError, match="selection_log_score"):
+            rule.select(rows)
+    with pytest.raises(ValueError, match="residual_max"):
+        BestScoreModelSelectionRule().select(
+            [{"iteration": 1, "n_selected": 1, "residual_max": -np.inf}]
+        )
 
 
 def _records():
@@ -90,24 +116,17 @@ def test_factory_supports_keep_last_and_best_score():
     assert best.score_name == "custom_score"
 
 
-def test_factory_supports_keep_best_rmse_alias():
-    best = model_selection_rule_from_config("keep_best_rmse")
-
+@pytest.mark.parametrize(
+    "alias,score,step",
+    [("keep_best_rmse", "residual_rmse", 1), ("keep_best_rmax", "residual_max", 2)],
+)
+def test_best_score_alias(alias, score, step):
+    best = model_selection_rule_from_config(alias)
     assert isinstance(best, BestScoreModelSelectionRule)
-    assert best.score_name == "residual_rmse"
-    assert best.rule_name == "keep_best_rmse"
-    assert best.select(_records()).rule_name == "keep_best_rmse"
-    assert best.select(_records()).retained_iteration == 1
-
-
-def test_factory_supports_keep_best_rmax_alias():
-    best = model_selection_rule_from_config("keep_best_rmax")
-
-    assert isinstance(best, BestScoreModelSelectionRule)
-    assert best.score_name == "residual_max"
-    assert best.rule_name == "keep_best_rmax"
-    assert best.select(_records()).rule_name == "keep_best_rmax"
-    assert best.select(_records()).retained_iteration == 2
+    assert best.score_name == score
+    assert best.rule_name == alias
+    assert best.select(_records()).rule_name == alias
+    assert best.select(_records()).retained_iteration == step
 
 
 def test_factory_unknown_rule_raises():
@@ -117,13 +136,13 @@ def test_factory_unknown_rule_raises():
 
 def test_result_and_rules_are_frozen_dataclasses():
     result = KeepLastModelSelectionRule().select(_records())
-    with pytest.raises(Exception):
+    with pytest.raises(FrozenInstanceError):
         result.retained_iteration = 99
 
     keep = KeepLastModelSelectionRule()
-    with pytest.raises(Exception):
+    with pytest.raises(FrozenInstanceError):
         keep.rule_name = "other"
 
     best = BestScoreModelSelectionRule()
-    with pytest.raises(Exception):
+    with pytest.raises(FrozenInstanceError):
         best.score_name = "other"

@@ -1,4 +1,5 @@
 import json
+from dataclasses import FrozenInstanceError
 
 import numpy as np
 import pytest
@@ -77,5 +78,5 @@ def test_greedy_history_unknown_field_raises():
 def test_greedy_step_record_is_frozen():
     record = _record()
 
-    with pytest.raises(Exception):
+    with pytest.raises(FrozenInstanceError):
         record.iteration = 99

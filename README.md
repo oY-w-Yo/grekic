@@ -45,20 +45,20 @@ The default model rule keeps the earliest prefix with the smallest maximum
 training residual. `model.predict` evaluates that retained prefix. Request
 `KeepLastModelSelectionRule()` to use the terminal prefix.
 
-If observations may repeat, [check or clean them explicitly](grekic_usage_note.md#checking-repeated-observations)
+If observations may repeat, [check or clean them explicitly](docs/USAGE.md#checking-repeated-observations)
 before fitting. Both solvers preserve the supplied rows.
 
 ## Where to start
 
-- [Using the solvers](grekic_usage_note.md#point-samples) covers preselected
+- [Using the solvers](docs/USAGE.md#point-samples) covers preselected
   observations, stopping, history and persistence.
-- [Generalized collocation](grekic_usage_note.md#generalized-collocation)
+- [Generalized collocation](docs/USAGE.md#generalized-collocation)
   fits a value and a partial derivative at one site and checks the exact answer.
-- [Expansions](grekic_usage_note.md#independent-expansions) constructs kernel
+- [Expansions](docs/USAGE.md#independent-expansions) constructs kernel
   sums and ordered orthonormal bases without training data.
-- [Extending GreKIC](grekic_usage_note.md#extension-points) explains
+- [Extending GreKIC](docs/USAGE.md#extension-points) explains
   mathematical assumptions, user-defined rules and reusable components.
-- [Migration](grekic_usage_note.md#migration-from-the-flat-layout) lists
+- [Migration](docs/USAGE.md#migration-from-the-flat-layout) lists
   behavior changes relevant to existing experiments.
 
 ## Tests

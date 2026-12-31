@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import sys
 import warnings
 from dataclasses import dataclass
 from io import BytesIO
@@ -13,8 +12,10 @@ import numpy as np
 
 from ..utils.validation import (
     _as_1d_finite_array,
+    _divide_by_scales,
     _immutable_copy,
     _is_integer,
+    _is_real_scalar,
     validate_index_range,
     validate_nonnegative_float,
     validate_positive_int,
@@ -24,7 +25,7 @@ from .candidate_selection import (
     BetaGreedyPointSelectionRule,
     NoEligibleCandidateError,
 )
-from .history import GreedyHistory, GreedyStepRecord
+from .history import GreedyHistory, GreedyStepRecord, _quality
 
 STOP_MAX_CENTERS = "max_centers"
 STOP_ALL_CANDIDATES = "all_candidates_selected"
@@ -180,11 +181,16 @@ class GreedyState:
         """Append a checked column at an unused index in a writable workspace."""
         k = self.n_selected
         with np.errstate(over="raise", invalid="raise"):
-            coeff = float(self.residual[idx] / normalizer)
-            residual = self.residual - coeff * column
+            # Geometry depends only on the chosen pivot and the current basis.
             power_sq = self.power_candidates_sq - column**2
+            # The target enters only in the projection coefficient and residual.
+            coeff = float(self.residual[idx] / normalizer)
+            if coeff == 0 and self.residual[idx] != 0:
+                raise FloatingPointError("Newton coefficient underflow.")
+            residual = self.residual - coeff * column
         np.maximum(power_sq, 0.0, out=power_sq)
         power_sq[idx] = 0.0
+        # Publish both updates together after the arithmetic has succeeded.
         self.basis_values[:, k] = column
         self.residual[:] = residual
         self.power_candidates_sq[:] = power_sq
@@ -200,8 +206,14 @@ class GreedyState:
         return self._prefix(k, copy_basis)
 
     def _reconstruct(self, basis, coefficients, indices):
-        residual = self.initial_residual - basis @ coefficients
-        power_sq = self.initial_power_candidates_sq - np.einsum("ij,ij->i", basis, basis)
+        # Replay the original subtractions. A full dot product can overflow
+        # even when every intermediate residual on the path is finite.
+        residual = self.initial_residual.copy()
+        power_sq = self.initial_power_candidates_sq.copy()
+        with np.errstate(over="raise", invalid="raise"):
+            for column, coeff in zip(basis.T, coefficients, strict=True):
+                residual -= coeff * column
+                power_sq -= column**2
         np.maximum(power_sq, 0.0, out=power_sq)
         power_sq[indices] = 0.0
         return residual, power_sq
@@ -275,7 +287,10 @@ class GreedyState:
                 raise ValueError(f"Invalid triangular diagonal at index {i}: {diag!r}.")
             if i + 1 < k:
                 alpha[i] -= lower[i + 1 :, i] @ alpha[i + 1 :]
+            numerator = alpha[i]
             alpha[i] /= diag
+            if alpha[i] == 0 and numerator != 0:
+                raise FloatingPointError(f"Representer coefficient underflow at index {i}.")
         if not np.isfinite(alpha).all():
             raise ValueError("Non-finite representer coefficients.")
         return alpha
@@ -356,46 +371,6 @@ class GreedyProcessResult:
     stop_reason: str
 
 
-def _metrics(residual: np.ndarray, power: np.ndarray) -> dict[str, float]:
-    """Retain the usual RMSE rounding in range, rescale extreme norms."""
-    maximum = float(np.abs(residual).max())
-    limits = sys.float_info
-    if maximum == 0:
-        rmse = 0.0
-    # Leave headroom for positive rounding error in both squaring and summation.
-    elif maximum < math.sqrt(limits.min * residual.size) or maximum >= 0.5 * math.sqrt(
-        limits.max / residual.size
-    ):
-        rmse = maximum * np.sqrt(((residual / maximum) ** 2).mean())
-    elif type(residual) is np.ndarray and residual.dtype == np.float64:
-        # Keep NumPy's summation order without the generic dtype logic of mean.
-        rmse = math.sqrt((residual**2).sum() / residual.size)
-    else:
-        rmse = np.sqrt((residual**2).mean())
-    return dict(residual_rmse=float(rmse), residual_max=maximum, power_max=float(power.max()))
-
-
-def _quality(state, scales, normalize_conditions):
-    """Measure the solve state and, if requested, its other pointwise scale."""
-    residual = state.residual
-    power = np.sqrt(state.power_candidates_sq)
-    solve = _metrics(residual, power)
-    if scales is None:
-        return solve
-    with np.errstate(over="raise", divide="raise", invalid="raise"):
-        if normalize_conditions:
-            raw = _metrics(residual * scales, power * scales)
-            normalized = solve
-        else:
-            raw = solve
-            normalized = _metrics(residual / scales, power / scales)
-    return {
-        **solve,
-        **{"raw_" + key: value for key, value in raw.items()},
-        **{"normalized_" + key: value for key, value in normalized.items()},
-    }
-
-
 def _validate_scales(scales, normalize_conditions, n):
     if not isinstance(normalize_conditions, bool):
         raise ValueError("normalize_conditions must be a bool.")
@@ -440,8 +415,12 @@ class _Stopping:
         return STOP_ACCURACY_REACHED
 
 
-def _optional_float(value):
-    return float(value) if value is not None else None
+def _optional_score(value):
+    if value is None:
+        return None
+    if not _is_real_scalar(value):
+        raise ValueError("Selection score must be a real number.")
+    return int(value) if _is_integer(value) else float(value)
 
 
 def run_greedy_process(
@@ -474,12 +453,16 @@ def run_greedy_process(
     stopping = _Stopping(residual_tol, residual_max_tol, power_max_tol, stopping_mode)
 
     def build(idx, pivot):
-        actual, normalizer, column = basis_builder(idx)
+        # Only the public basis-builder protocol uses this exception to stop.
+        try:
+            actual, normalizer, column = basis_builder(idx)
+        except PowerTooSmallError:
+            return None
         if validate_index_range(actual, lo=0, hi=n, name="basis index") != idx:
             raise ValueError("Basis builder returned a different candidate index.")
         normalizer = validate_nonnegative_float(normalizer, name="normalizer")
         if not normalizer:
-            raise PowerTooSmallError("Newton normalizer must be strictly positive.")
+            return None
         column = np.asarray(column)
         if column.shape != (n,) or column.dtype.kind not in "iuf":
             raise ValueError("basis_values must be a real vector matching the candidates.")
@@ -523,7 +506,8 @@ def _extend(
     step_observer,
 ):
     """Continue an aligned finite state within its budget. Build returns a positive
-    normalizer and a real vector of length n. Validate the projected values here.
+    normalizer and a real column, or None when the pivot fails the power test.
+    Errors raised while evaluating a column must propagate to the caller.
     """
     builtin = (
         type(rule) is BetaGreedyPointSelectionRule
@@ -547,8 +531,8 @@ def _extend(
         p = np.sqrt(state.power_candidates_sq)
         if scale_scores:
             with np.errstate(over="raise", invalid="raise", divide="raise"):
-                a /= scales
-                p /= scales
+                a = _divide_by_scales(a, scales, name="Selection residual normalization")
+                p = _divide_by_scales(p, scales, name="Selection power normalization")
 
         # Exact built-ins share scoring with public select. External methods
         # can modify their inputs, never the path's eligibility mask or history.
@@ -572,8 +556,8 @@ def _extend(
                 ):
                     raise TypeError("abs_residual, power and rule_name are required.")
                 rule_name = str(selection.rule_name)
-                score = _optional_float(selection.score)
-                log_score = _optional_float(selection.log_score)
+                score = _optional_score(selection.score)
+                log_score = _optional_score(selection.log_score)
                 pivot = math.sqrt(state.power_candidates_sq[idx])
                 scale = float(scales[idx]) if scale_scores else 1.0
                 selected_p = pivot / scale
@@ -583,11 +567,11 @@ def _extend(
                 raise
             stop_reason = STOP_NO_ELIGIBLE
             break
-        try:
-            normalizer, column = build(idx, pivot)
-        except PowerTooSmallError:
+        step = build(idx, pivot)
+        if step is None:
             stop_reason = STOP_POWER_TOO_SMALL
             break
+        normalizer, column = step
         if not np.isfinite(column).all():
             raise ValueError("Non-finite Newton column.")
         if column[idx] <= 0:

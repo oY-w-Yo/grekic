@@ -17,7 +17,7 @@ from ..utils.validation import (
     _immutable_copy,
     _is_integer,
 )
-from .differentiation import validate_multi_index
+from .differentiation import _DifferentialOperator, validate_multi_index
 
 
 class LinearFunctional(ABC):
@@ -46,7 +46,7 @@ class LinearFunctional(ABC):
 
     @abstractmethod
     def restrict(self, indices) -> LinearFunctional:
-        """Restrict point-dependent metadata to selected point indices."""
+        """Return the already bound functional on the selected rows, in index order."""
         ...
 
     @abstractmethod
@@ -67,7 +67,7 @@ class ValueFunctional(LinearFunctional):
         _as_valid_finite_point_matrix(collocation_points, name="collocation_points")
 
     def restrict(self, indices) -> ValueFunctional:
-        del indices
+        _as_1d_integer_array(indices, name="indices")
         return self
 
     def to_dict(self) -> dict[str, Any]:
@@ -153,7 +153,7 @@ class LaplacianFunctional(LinearFunctional):
         _as_valid_finite_point_matrix(collocation_points, name="collocation_points")
 
     def restrict(self, indices) -> LaplacianFunctional:
-        del indices
+        _as_1d_integer_array(indices, name="indices")
         return self
 
     def to_dict(self) -> dict[str, Any]:
@@ -184,6 +184,7 @@ class PartialDerivativeFunctional(LinearFunctional):
             )
 
     def restrict(self, indices) -> PartialDerivativeFunctional:
+        _as_1d_integer_array(indices, name="indices")
         return self
 
     def to_dict(self) -> dict[str, Any]:
@@ -229,10 +230,12 @@ class FunctionalTerm:
     def bind(self, points: np.ndarray) -> FunctionalTerm:
         return self._bind(_as_valid_finite_point_matrix(points, name="collocation_points"))
 
-    def _bind(self, points):
+    def _bind(self, points, *, already_bound=False):
         c = self.coefficient
-        bound = _bind_on_points(self.functional, points)
+        bound = _bind_on_points(self.functional, points, already_bound=already_bound)
         if callable(c):
+            if already_bound:
+                raise ValueError("A bound term must have a numeric coefficient.")
             c = _coefficient(c(points))
         if isinstance(c, np.ndarray) and len(c) != len(points):
             raise ValueError(f"coefficient must have shape ({len(points)},), got {c.shape}.")
@@ -291,9 +294,12 @@ class LinearCombinationFunctional(LinearFunctional):
         X = _as_valid_finite_point_matrix(collocation_points, name="collocation_points")
         return self._bind_terms(X)
 
-    def _bind_terms(self, X):
+    def _bind_terms(self, X, *, already_bound=False):
         terms = tuple(
-            term._bind(X) if type(term) is FunctionalTerm else term.bind(X) for term in self.terms
+            FunctionalTerm._bind(term, X, already_bound=already_bound)
+            if type(term) is FunctionalTerm or already_bound
+            else term.bind(X)
+            for term in self.terms
         )
         if self._robin:
             zero = np.ones(len(X), dtype=bool)
@@ -315,6 +321,49 @@ class LinearCombinationFunctional(LinearFunctional):
 
     def to_dict(self) -> dict[str, Any]:
         return {"type": self.name, "terms": [term.to_dict() for term in self.terms]}
+
+
+_BASIC = (
+    ValueFunctional,
+    DirectionalDerivativeFunctional,
+    LaplacianFunctional,
+    PartialDerivativeFunctional,
+)
+
+
+def _terms(f, scale=1.0):
+    """Expand bound built-in combinations only. Preserve external concrete types."""
+    if type(f) is LinearCombinationFunctional:
+        for term in f.terms:
+            weight = scale * term.coefficient
+            if np.any(weight):
+                yield from _terms(term.functional, weight)
+    else:
+        yield scale, f
+
+
+def _decompose(functional, shape):
+    """Separate known derivatives from opaque observations before dispatch."""
+    return _collect_terms(_terms(functional), shape)
+
+
+def _collect_terms(terms, shape):
+    operator = _DifferentialOperator(shape)
+    external = []
+    for weight, f in terms:
+        c = np.broadcast_to(weight, (shape[0],))
+        if type(f) not in _BASIC:
+            external.append((c, f))
+            continue
+        if type(f) is ValueFunctional:
+            operator.add_partial((0,) * shape[1], c)
+        elif type(f) is DirectionalDerivativeFunctional:
+            operator.add_gradient(c[:, None] * f.directions)
+        elif type(f) is LaplacianFunctional:
+            operator.add_laplacian(c)
+        else:
+            operator.add_partial(f.multi_index, c)
+    return operator.reduced(), tuple(external)
 
 
 def second_order_elliptic_functional(
@@ -361,25 +410,33 @@ def robin_functional(
     if isinstance(a, float) and isinstance(b, float) and a == b == 0:
         raise ValueError("At least one of alpha and beta must be nonzero.")
     derivative = neumann_functional(normals)
-    terms = tuple(
-        FunctionalTerm(c, f)
-        for c, f in ((a, ValueFunctional()), (b, derivative))
-        if not isinstance(c, float) or c != 0
-    )
+    # Even an inactive normal must match the sites at binding time.
+    terms = (FunctionalTerm(b, derivative),)
+    if not isinstance(a, float) or a != 0:
+        terms = (FunctionalTerm(a, ValueFunctional()), *terms)
     return LinearCombinationFunctional(terms, _robin=True)
 
 
-def _bind_on_points(functional, points):
+def _bind_on_points(functional, points, *, already_bound=False):
     """Apply just the family constraints on an already validated point matrix."""
     cls = type(functional)
     if cls is DirectionalDerivativeFunctional:
         functional._check_shape(points)
     elif cls is PartialDerivativeFunctional:
         functional._check_dimension(points)
-    elif cls is LinearCombinationFunctional:
-        return functional._bind_terms(points)
+    elif cls is LinearCombinationFunctional or (
+        already_bound
+        and cls.validate_collocation_points
+        is LinearCombinationFunctional.validate_collocation_points
+    ):
+        # The inherited combination validator calls bind(), including on subclasses.
+        return LinearCombinationFunctional._bind_terms(
+            functional, points, already_bound=already_bound
+        )
     elif cls not in (ValueFunctional, LaplacianFunctional):
-        return functional.bind(points)
+        if not already_bound:
+            return functional.bind(points)
+        functional.validate_collocation_points(points)
     return functional
 
 
@@ -391,15 +448,26 @@ class ObservationGroup:
     collocation_points: np.ndarray = _ArrayView()
 
     def __post_init__(self) -> None:
-        if not isinstance(self.functional, LinearFunctional):
+        self._initialize(self.functional, self.collocation_points, already_bound=False)
+
+    @classmethod
+    def _from_bound(cls, functional, points):
+        """Restore or take rows without recomputing parameters on a different batch."""
+        group = object.__new__(cls)
+        group._initialize(functional, points, already_bound=True)
+        return group
+
+    def _initialize(self, functional, points, *, already_bound):
+        if not isinstance(functional, LinearFunctional):
             raise TypeError("functional must be a LinearFunctional.")
-        points = _as_valid_finite_point_matrix(self.collocation_points, name="collocation_points")
+        points = _as_valid_finite_point_matrix(points, name="collocation_points")
         X = _immutable_copy(points)
+        bound = _bind_on_points(functional, X, already_bound=already_bound)
         object.__setattr__(self, "collocation_points", X)
-        object.__setattr__(self, "functional", _bind_on_points(self.functional, X))
+        object.__setattr__(self, "functional", bound)
 
     def __reduce__(self):
-        return type(self), (self.functional, self.collocation_points)
+        return type(self)._from_bound, (self.functional, self.collocation_points)
 
     @property
     def n_conditions(self):
@@ -413,7 +481,9 @@ class ObservationGroup:
         idx = _as_1d_integer_array(indices, name="indices")
         if np.any(idx < 0) or np.any(idx >= self.n_conditions):
             raise IndexError(f"indices must be in [0, {self.n_conditions}).")
-        return ObservationGroup(self.functional.restrict(idx), self.collocation_points[idx])
+        return ObservationGroup._from_bound(
+            self.functional.restrict(idx), self.collocation_points[idx]
+        )
 
 
 class _PositionViews(_ArrayView):

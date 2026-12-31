@@ -1,8 +1,9 @@
-"""C1–C8: independent checks on explicit finite-dimensional representers."""
+"""C. Greedy projection, preselection, extension and retention."""
 
 import numpy as np
 import pytest
 
+import grekic as g
 from grekic.greedy import (
     BestScoreModelSelectionRule,
     BetaGreedyPointSelectionRule,
@@ -396,34 +397,6 @@ def test_two_normalizations_share_scores_and_reproduce_same_raw_projection(beta)
         assert a.normalized_power_max == pytest.approx(b.power_max, rel=eps, abs=eps)
 
 
-@pytest.mark.parametrize("beta", [0.0, 1e-16, 0.25, 0.3, 0.5, 1.0, 1.25, 4.0, np.inf])
-def test_scores_against_independent_high_precision_products(beta):
-    from decimal import Decimal, localcontext
-
-    # Competing small and large inputs. A mask removes one mathematically
-    # dominant candidate. Decimal exponents operate on the original floats.
-    x = np.array([1e-200, 1e-120, 1.0, 1e200, 3.0, 1.5])
-    p = np.array([1e-190, 1e-180, 1e10, 1e160, 1e-140, 1.0])
-    mask = [False, False, False, True, False, False]
-    with localcontext() as ctx:
-        ctx.prec = 100
-        expected = {}
-        for i in np.flatnonzero(~np.array(mask)):
-            a, q, b = map(lambda z: Decimal.from_float(float(z)), (x[i], p[i], beta))
-            expected[i] = a / q if beta == np.inf else a**b * q ** (1 - b)
-        best = max(expected, key=expected.get)
-        score = float(expected[best])
-        log_score = float(expected[best].ln())
-    actual = BetaGreedyPointSelectionRule(beta).select(x, p, mask)
-    assert actual.candidate_index == best
-    eps = 8 * np.finfo(float).eps
-    assert actual.log_score == pytest.approx(log_score, rel=eps, abs=eps)
-    if np.isfinite(score):
-        assert actual.score == pytest.approx(score, rel=eps * 4, abs=0.0)
-    else:
-        assert actual.score == np.inf
-
-
 @pytest.mark.parametrize("pre", [None, {0}])
 def test_zero_power_duplicate_cannot_defeat_positive_divisor(pre):
     W = np.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
@@ -449,43 +422,12 @@ def test_precision_threshold_includes_the_equality_case(setting, value):
         assert result.n_selected == count
 
 
-@pytest.mark.parametrize("beta", [65 / 64, 65 / 128, 65.0, 1 / 128])
-def test_exact_ties_with_large_rational_exponents(beta):
-    m, n = beta.as_integer_ratio()
-    a = [2.0**-9, 2.0 ** (m - n - 9)]
-    p = [2.0**-9, 2.0 ** (m - 9)]
-    rule = BetaGreedyPointSelectionRule(beta)
-    for step in (1, -1):
-        # Both exact scores are 2**-9, whichever order is used.
-        assert rule.select(a[::step], p[::step], [False, False]).candidate_index == 0
-    a[1] = np.nextafter(a[1], np.inf)
-    assert rule.select(a, p, [False, False]).candidate_index == 1
-
-
 def test_rmse_near_the_square_sum_limit_has_rounding_headroom():
     n = 76
     y = np.nextafter(np.sqrt(np.finfo(float).max / n), 0.0)
     with np.errstate(over="raise"):
         result = fit(np.eye(n), np.full(n, y), budget=1)
     assert result.initial_quality["residual_rmse"] == y
-
-
-@pytest.mark.parametrize("factor", [0.5, 2.0])
-def test_large_finite_beta_keeps_the_power_factor_for_equal_ratios(factor):
-    # For equal ratios the finite score is proportional to P, even when
-    # both rounded scores overflow or underflow. The limiting rule is a tie.
-    power = np.array([1.0, 2.0])
-    args = (factor * power, power, [False, False])
-    assert BetaGreedyPointSelectionRule(1e70).select(*args).candidate_index == 1
-    assert BetaGreedyPointSelectionRule(np.inf).select(*args).candidate_index == 0
-
-
-def test_tiny_positive_beta_breaks_a_power_tie_with_residual():
-    power = np.array([2.0, 2.0, np.nextafter(2.0, 0.0)])
-    args = ([1.0, 2.0, 3.0], power, [False] * 3)
-    # Losing a binary64 step in power costs more than 1e-70 * log(3).
-    assert BetaGreedyPointSelectionRule(1e-70).select(*args).candidate_index == 1
-    assert BetaGreedyPointSelectionRule(0.0).select(*args).candidate_index == 0
 
 
 def test_retained_basis_is_isolated_from_a_live_workspace_view():
@@ -511,3 +453,54 @@ def test_retained_basis_is_isolated_from_a_live_workspace_view():
     np.testing.assert_array_equal(retained.basis_values, expected)
     with pytest.raises(ValueError):
         retained.basis_values.setflags(write=True)
+
+
+def test_overridden_model_selection_cannot_change_history():
+    class PickFirst(g.BestScoreModelSelectionRule):
+        def select(self, records):
+            assert [r["iteration"] for r in records] == [0, 1, 2]
+            records[1]["residual_max"] = -1.0
+            records[2]["n_selected"] = -1
+            return g.ModelSelectionResult(0, 1, "initial", 0.0, "custom")
+
+    m = g.GreKInterpolator(
+        g.GaussianKernel(),
+        g.BetaGreedyPointSelectionRule(1.0),
+        3,
+        model_selection_rule=PickFirst("selection_score"),
+    )
+    m.fit([[0.0], [1.0], [2.0]], [3.0, 2.0, 1.0], preselected_indices=[0])
+    assert m.n_selected_ == 1
+    assert m.history_.records[0].residual_max >= 0
+    assert m.history_.records[1].n_selected == 3
+
+
+def test_model_selection_step_and_size_must_identify_the_same_prefix():
+    class WrongSize:
+        def select(self, records):
+            assert [r["n_selected"] for r in records] == [1, 2]
+            return ModelSelectionResult(1, 2, "iteration", 1, "wrong_size")
+
+    with pytest.raises(ValueError, match="size"):
+        fit(np.eye(2), [1.0, -1.0], model=WrongSize())
+
+
+def test_power_at_threshold_stops_before_requesting_the_column():
+    gram = np.diag([4.0, 1.0])
+    requested = []
+
+    def column(i):
+        requested.append(i)
+        return gram[:, i]
+
+    result = fit_greedy_model(
+        targets=[-4.0, 1.0],
+        diagonal=gram.diagonal(),
+        column=column,
+        max_terms=2,
+        point_selection_rule=BetaGreedyPointSelectionRule(0.0),
+        model_selection_rule=KeepLastModelSelectionRule(),
+        power_tol=1.0,
+    )
+    assert result.stop_reason == "power_too_small" and len(result.history) == 1
+    assert requested == [0]

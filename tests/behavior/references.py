@@ -27,3 +27,23 @@ def projection(W, f, indices):
     error = f - Q @ coefficients
     power = np.linalg.norm(W - B @ Q.T, axis=1)
     return B, coefficients, W @ error, power, np.linalg.norm(error)
+
+
+def directional_difference(function, points, directions, h=1e-5):
+    """Centered difference at one site at a time, retaining the row order."""
+    rows = []
+    for x, direction in zip(points, directions):
+        step = h * direction[None, :]
+        rows.append((function(x[None, :] + step)[0] - function(x[None, :] - step)[0]) / (2 * h))
+    return np.stack(rows)
+
+
+def laplacian_difference(function, points, h=1e-4):
+    """Sum pure second differences over the coordinates of the first argument."""
+    center = function(points)
+    result = np.zeros_like(center)
+    for i in range(points.shape[1]):
+        step = np.zeros_like(points)
+        step[:, i] = h
+        result += (function(points + step) - 2 * center + function(points - step)) / (h * h)
+    return result

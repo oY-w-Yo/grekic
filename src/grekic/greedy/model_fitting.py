@@ -15,7 +15,7 @@ from ..utils.validation import (
     validate_positive_int,
 )
 from .candidate_selection import BasePointSelectionRule
-from .history import GreedyHistory, GreedyStepRecord
+from .history import GreedyHistory, GreedyStepRecord, _quality
 from .model_selection import (
     BaseModelSelectionRule,
     BestScoreModelSelectionRule,
@@ -24,12 +24,10 @@ from .model_selection import (
 from .path_construction import (
     ConditionNumberProvider,
     GreedyState,
-    PowerTooSmallError,
     StepObserver,
     _extend,
     _prefix_index,
     _project,
-    _quality,
     _readonly,
     _Stopping,
     _validate_scales,
@@ -61,12 +59,6 @@ class GreedyFitResult:
     @property
     def n_selected(self) -> int:
         return len(self.selected_indices)
-
-
-def meets_tolerances(quality, *, residual_tol, residual_max_tol, power_max_tol, stopping_mode):
-    """Apply the same precision test to a summary as to an in-flight state."""
-    stopping = _Stopping(residual_tol, residual_max_tol, power_max_tol, stopping_mode)
-    return stopping.reason(quality) is not None
 
 
 def _preselection(indices, n, budget):
@@ -178,6 +170,7 @@ def fit_greedy_model(
     retain_fit_state: bool = False,
     scales=None,
     normalize_conditions: bool = False,
+    original_targets=None,
     condition_number_provider: ConditionNumberProvider | None = None,
     step_observer: StepObserver | None = None,
     state_type: type[GreedyState] = GreedyState,
@@ -199,28 +192,19 @@ def fit_greedy_model(
         targets, diagonal, min(n, budget), retain=retain_fit_state
     )
     if m:
-        if (
-            isinstance(model_selection_rule, BestScoreModelSelectionRule)
-            and getattr(model_selection_rule.select, "__func__", None) is _BEST_SCORE
-        ):
-            score = model_selection_rule.score_name
-            names = ("residual_rmse", "residual_max", "power_max")
-            available = (
-                names
-                if scales is None
-                else (
-                    *names,
-                    *(prefix + key for prefix in ("raw_", "normalized_") for key in names),
-                )
-            )
-            if score not in (*available, "iteration", "n_selected"):
-                raise ValueError(
-                    f"best_score field '{score}' is unavailable at iteration 0 "
-                    "of a nonempty preselection."
-                )
         _initialize(state, pending, column)
 
-    initial = _quality(state, scales, normalize_conditions)
+    initial = _quality(state, scales, normalize_conditions, original_targets=original_targets)
+    if (
+        m
+        and isinstance(model_selection_rule, BestScoreModelSelectionRule)
+        and getattr(model_selection_rule.select, "__func__", None) is _BEST_SCORE
+        and model_selection_rule.score_name not in (*initial, "iteration", "n_selected")
+    ):
+        raise ValueError(
+            f"best_score field '{model_selection_rule.score_name}' is unavailable at iteration 0 "
+            "of a nonempty preselection."
+        )
     reason = stopping.reason(initial) if m else None
     if reason is not None:
         history = GreedyHistory(records=[])
@@ -228,7 +212,7 @@ def fit_greedy_model(
 
         def build(index, pivot):
             if pivot <= power_tol:
-                raise PowerTooSmallError(f"Candidate {index} power too small.")
+                return None
             return pivot, _project(state, index, _raw_column(column, index, n), pivot)
 
         path = _extend(
