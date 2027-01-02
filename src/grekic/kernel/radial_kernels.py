@@ -14,10 +14,13 @@ from typing import Any
 import numpy as np
 
 from ..utils.distances import (
+    _by_coordinate,
     _direction_projection,
     _distance,
+    _distance_tile_rows,
     _scaled_difference,
     _squared_distance,
+    _squared_distance_to_point,
 )
 from ..utils.validation import (
     _checked_result,
@@ -245,13 +248,12 @@ class RBFKernel(Kernel):
         kernel block with shape ``(n, m)`` before multiplying by ``v``.
         Row-chunking bounds that block to ``(chunk, m)``.
 
-        ``chunk_size`` resolution (first match wins):
+        A single row needs no chunking. For multiple rows, the priority is:
           1. Explicit ``chunk_size`` argument (when not ``None``).
           2. ``VKOGA_EVAL_PROD_CHUNK_SIZE`` environment variable.
-          3. Auto-estimated from ``VKOGA_EVAL_PROD_MEMORY_MB``
-             (default 64 MB), with GREKIC_EVAL_PROD_MEMORY_MB taking priority.
-          4. No chunking when none of the above produces a value smaller
-             than ``n``.
+          3. One squared-distance tile, reduced if needed to fit the memory
+             budget (``GREKIC_EVAL_PROD_MEMORY_MB``, then
+             ``VKOGA_EVAL_PROD_MEMORY_MB``, default 64 MiB).
         """
         X_arr, Y_arr = _point_pair(X, Y)
         v_arr = np.asarray(v, float)
@@ -266,7 +268,9 @@ class RBFKernel(Kernel):
             return np.empty(0, dtype=float)
 
         # ---- resolve chunk_size ----
-        if chunk_size is None:
+        if n == 1:
+            chunk_size = 1
+        elif chunk_size is None:
             raw = os.environ.get("VKOGA_EVAL_PROD_CHUNK_SIZE", "").strip()
             if raw:
                 chunk_size = int(raw)
@@ -281,7 +285,7 @@ class RBFKernel(Kernel):
             budget_bytes = int(memory_mb * 1024 * 1024 * 0.8)  # 80 % headroom
             # Peak intermediates inside eval() hold up to ~5 (chunk, m) float arrays.
             bytes_per_row = max(m * 8 * 5, 1)
-            chunk_size = int(budget_bytes // bytes_per_row)
+            chunk_size = min(_distance_tile_rows(m), budget_bytes // bytes_per_row)
 
         chunk_size = max(1, chunk_size)
 
@@ -398,7 +402,7 @@ class _AnalyticRBF(_BatchedPartials, RBFKernel):
                 if not diagonal:
                     return a[:, None] * self.eval(x, y) * b
                 if x is y or not self.gamma:
-                    return a * b
+                    return np.multiply(a, b, out=np.empty(shape))
             else:
                 return _RadialBlock(self, x, y, diagonal=diagonal).apply(left, right)
 
@@ -534,14 +538,17 @@ def _gaussian_profile(s):
 
 
 def _compact(op, shape):
-    def broadcast(a, target):
-        return np.broadcast_to(a, target) if a is not None and np.any(a) else None
+    # Keep constant coefficients as one-element arrays. NumPy broadcasts
+    # them when the pair block is formed, with array overflow semantics.
+    def coefficient(a):
+        if isinstance(a, np.ndarray):
+            return a if a.any() else None
+        return np.array([a]) if a else None
 
-    return (
-        broadcast(op.value, shape[0]),
-        broadcast(op.gradient, shape),
-        broadcast(op.laplacian, shape[0]),
-    )
+    direction = op.gradient
+    if direction is not None:
+        direction = np.broadcast_to(direction, shape) if direction.any() else None
+    return coefficient(op.value), direction, coefficient(op.laplacian)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -813,20 +820,16 @@ def _radial_columns(kernel, points):
         return general
     if not _square_first(gamma if gaussian else gamma * gamma):
         return general
-    # Keep the training layout. Even changing the stride of a two-term
-    # reduction can alter the last bit, and hence a later near-tie in greedy selection.
-    delta = np.empty_like(points)
-    d = points.shape[1]
-    by_coordinate = len(points) >= 1024 and d in (2, 3) and points.flags.c_contiguous
+    by_coordinate = _by_coordinate(points)
+    scratch = np.empty(len(points)) if by_coordinate else np.empty_like(points)
 
     def column(j):
         with np.errstate(over="ignore", under="ignore"):
             if by_coordinate:
-                for i in range(d):
-                    np.subtract(points[:, i], points[j, i], out=delta[:, i])
+                values = _squared_distance_to_point(points, points[j], scratch)
             else:
-                np.subtract(points, points[j], out=delta)
-            values = np.einsum("ij,ij->i", delta, delta)
+                np.subtract(points, points[j], out=scratch)
+                values = np.einsum("ij,ij->i", scratch, scratch)
             if gaussian:
                 values *= gamma
                 return _gaussian_profile(values)

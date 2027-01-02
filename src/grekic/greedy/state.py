@@ -210,21 +210,22 @@ class GreedyState:
         )
         indices = self.selected_candidate_indices[:k]
         lower = self.basis_values[indices, :k]
-        c = self.newton_coefficients[:k].copy()
+        c = np.empty(k, dtype=float)
         with np.errstate(over="ignore", invalid="ignore", under="ignore"):
             for i in range(k - 1, -1, -1):
-                diag = lower[i, i]
-                if not np.isfinite(diag) or diag <= 0:
+                diag = float(lower[i, i])
+                if not math.isfinite(diag) or diag <= 0:
                     raise ValueError(
                         f"Invalid triangular diagonal at index {indices[i]}: {diag!r}."
                     )
+                rhs = float(self.newton_coefficients[i])
                 if i + 1 < k:
-                    c[i] -= lower[i + 1 :, i] @ c[i + 1 :]
-                numerator = c[i]
-                c[i] /= diag
-                if not np.isfinite(c[i]) or (c[i] == 0 and numerator != 0):
+                    rhs -= float(lower[i + 1 :, i] @ c[i + 1 :])
+                value = rhs / diag
+                if not math.isfinite(value) or (value == 0 and rhs != 0):
                     raise FloatingPointError(
                         f"Back substitution at index {indices[i]} produced a non-finite "
                         "coefficient or underflow to zero."
                     )
+                c[i] = value
         return c

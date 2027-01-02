@@ -18,6 +18,36 @@ from grekic.utils import pairwise_euclidean_distance
 from ..kernels import gradients_from_partials, laplacians_from_partials
 
 
+def test_radial_product_uses_one_tile_unless_row_count_is_explicit(monkeypatch):
+    from grekic.utils import distances
+
+    x = np.arange(7.0)[:, None]
+    y = x[:3]
+    kernel = GaussianKernel(gamma=1.0)
+    sizes = []
+    evaluate = GaussianKernel._eval_points
+
+    def trace(self, points, centers):
+        sizes.append(len(points))
+        return evaluate(self, points, centers)
+
+    def blocks(chunk_size=None):
+        sizes.clear()
+        kernel.eval_prod(x, y, np.ones(len(y)), chunk_size=chunk_size)
+        return sizes
+
+    monkeypatch.setattr(GaussianKernel, "_eval_points", trace)
+    monkeypatch.setattr(distances, "_DISTANCE_TILE_ELEMENTS", 10)
+    monkeypatch.delenv("VKOGA_EVAL_PROD_CHUNK_SIZE", raising=False)
+    monkeypatch.setenv("GREKIC_EVAL_PROD_MEMORY_MB", "64")
+    assert blocks() == [3, 3, 1]
+    monkeypatch.setenv("GREKIC_EVAL_PROD_MEMORY_MB", "0.0003")
+    assert blocks() == [2, 2, 2, 1]
+    monkeypatch.setenv("VKOGA_EVAL_PROD_CHUNK_SIZE", "4")
+    assert blocks() == [4, 3]
+    assert blocks(5) == [5, 2]
+
+
 def test_matern32_eval_prod_matches_eval_matvec_with_and_without_chunking():
     rng = np.random.default_rng(123)
     X = rng.normal(size=(17, 3))

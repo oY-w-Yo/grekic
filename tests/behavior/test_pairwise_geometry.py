@@ -148,3 +148,14 @@ def test_pairwise_euclidean_distance_shape_and_values():
     )
     assert D.shape == (2, 3)
     np.testing.assert_allclose(D, expected)
+
+
+def test_planar_distances_across_tiles_with_strided_points():
+    # The last tile is shorter. A 3-4-5 triangle gives exact distances
+    # independently of the ordering and strides of both point arrays.
+    i = np.arange(523.0)[::-1]
+    j = np.arange(514.0)[::2]
+    x = np.column_stack((4 * i, 3 * i))[:, ::-1]
+    y = np.asfortranarray(np.column_stack((3 * j, 4 * j)))
+    distances = pairwise_euclidean_distance(x, y)
+    np.testing.assert_array_equal(distances, 5 * np.abs(i[:, None] - j))

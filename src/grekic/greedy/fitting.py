@@ -6,6 +6,7 @@ import math
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from operator import attrgetter
 
 import numpy as np
 
@@ -330,11 +331,20 @@ def _initialize(state, indices, column):
 
 
 def _choose_prefix(rule, initial, m, history):
-    if (
-        type(rule) is KeepLastModelSelectionRule
-        and getattr(rule.select, "__func__", None) is _KEEP_LAST
-    ):
+    method = getattr(rule.select, "__func__", None)
+    if type(rule) is KeepLastModelSelectionRule and method is _KEEP_LAST:
         return len(history), m + len(history)
+    if (
+        type(rule) is BestScoreModelSelectionRule
+        and method is _BEST_SCORE
+        and rule.score_name in ("residual_max", "residual_rmse")
+    ):
+        score = attrgetter(rule.score_name)
+        best = min(history.records, key=score, default=None)
+        # A nonempty preselection is iteration zero and wins ties.
+        if best is None or (m and initial[rule.score_name] <= score(best)):
+            return 0, m
+        return best.iteration, best.n_selected
     rows = history.records_to_dicts()
     if m:
         row = dict.fromkeys(RECORD_FIELDS)

@@ -191,10 +191,11 @@ def test_weight_derivatives_are_independent_of_active_rows_and_chunks(override):
 
 
 @pytest.mark.parametrize("family", [GaussianKernel, Matern32Kernel])
-def test_large_2d_training_column_matches_scalar_profile(family):
+@pytest.mark.parametrize("dimension", [2, 3])
+def test_large_training_column_matches_scalar_profile(family, dimension):
     # With one nonzero target, f-greedy chooses its unit-diagonal representer.
     # The first-step residual therefore checks the actual optimized column.
-    x = np.random.default_rng(42).random((1024, 2))
+    x = np.random.default_rng(42).random((1024, dimension))
     j = 131
     y = np.zeros(len(x))
     y[j] = 1.0

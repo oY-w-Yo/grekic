@@ -531,7 +531,8 @@ def test_retained_basis_is_isolated_from_a_live_workspace_view():
         retained.basis_values.setflags(write=True)
 
 
-def test_overridden_model_selection_cannot_change_history():
+@pytest.mark.parametrize("field", ["selection_score", "residual_max"])
+def test_overridden_model_selection_cannot_change_history(field):
     class PickFirst(BestScoreModelSelectionRule):
         def select(self, records):
             assert [r["iteration"] for r in records] == [0, 1, 2]
@@ -543,7 +544,7 @@ def test_overridden_model_selection_cannot_change_history():
         np.eye(3),
         [3.0, 2.0, 1.0],
         beta=1,
-        model=PickFirst("selection_score"),
+        model=PickFirst(field),
         preselected_indices=[0],
     )
     assert m.n_selected == 1

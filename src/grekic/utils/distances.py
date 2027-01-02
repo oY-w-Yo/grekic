@@ -6,6 +6,13 @@ import numpy as np
 
 from .validation import as_valid_point_matrix
 
+_DISTANCE_TILE_ELEMENTS = 1 << 17
+
+
+def _distance_tile_rows(width):
+    """Keep at least one full row, even when it exceeds the tile budget."""
+    return max(1, _DISTANCE_TILE_ELEMENTS // max(1, width))
+
 
 def _point_pair(X, Y):
     x = as_valid_point_matrix(X, name="X")
@@ -18,6 +25,25 @@ def _point_pair(X, Y):
     return x, y
 
 
+def _by_coordinate(points):
+    return (
+        len(points) >= 1024
+        and points.shape[1] in (2, 3)
+        and points.flags.c_contiguous
+    )
+
+
+def _squared_distance_to_point(points, point, scratch):
+    """Keep the same summation order for training and single-column eval."""
+    values = np.subtract(points[:, 0], point[0])
+    np.square(values, out=values)
+    for i in range(1, points.shape[1]):
+        np.subtract(points[:, i], point[i], out=scratch)
+        np.square(scratch, out=scratch)
+        values += scratch
+    return values
+
+
 def _squared_distance(x, y):
     """Use direct differences, also for off-diagonal overlaps.
 
@@ -25,31 +51,34 @@ def _squared_distance(x, y):
     queries, stream coordinates in row tiles rather than allocating n*m*d.
     """
     n, m = len(x), len(y)
-    with np.errstate(over="ignore", under="ignore"):
-        if m == 1 or n == 1:
-            diff = x - y
-            return np.einsum("ij,ij->i", diff, diff).reshape(n, m)
-        result = np.empty((n, m))
-        if not result.size:
-            return result
-        # Contiguous columns help strided high-dimensional inputs. Limit
-        # this optional copy to the same budget as the scratch array.
-        tile = 1 << 17
-        if y.size <= tile:
-            y = np.asfortranarray(y)
-        rows = max(1, tile // m)
-        scratch = np.empty((min(n, rows), m)) if x.shape[1] > 1 else None
-        for start in range(0, n, rows):
-            block = result[start : start + rows]
-            coords = x[start : start + rows]
-            np.subtract(coords[:, 0, None], y[:, 0], out=block)
-            np.square(block, out=block)
-            for i in range(1, x.shape[1]):
-                delta = scratch[: len(block)]
-                np.subtract(coords[:, i, None], y[:, i], out=delta)
-                np.square(delta, out=delta)
-                block += delta
+    if m == 1 or n == 1:
+        points, point = (x, y[0]) if m == 1 else (y, x[0])
+        if _by_coordinate(points):
+            return _squared_distance_to_point(
+                points, point, np.empty(len(points))
+            ).reshape(n, m)
+        diff = x - y
+        return np.einsum("ij,ij->i", diff, diff).reshape(n, m)
+    result = np.empty((n, m))
+    if not result.size:
         return result
+    # Contiguous columns help strided high-dimensional inputs. Limit
+    # this optional copy to the same budget as the scratch array.
+    if y.size <= _DISTANCE_TILE_ELEMENTS:
+        y = np.asfortranarray(y)
+    rows = _distance_tile_rows(m)
+    scratch = np.empty((min(n, rows), m)) if x.shape[1] > 1 else None
+    for start in range(0, n, rows):
+        block = result[start : start + rows]
+        coords = x[start : start + rows]
+        np.subtract(coords[:, 0, None], y[:, 0], out=block)
+        np.square(block, out=block)
+        for i in range(1, x.shape[1]):
+            delta = scratch[: len(block)]
+            np.subtract(coords[:, i, None], y[:, i], out=delta)
+            np.square(delta, out=delta)
+            block += delta
+    return result
 
 
 def _scaled_difference(x, y, scale):
@@ -74,9 +103,21 @@ def _distance(x, y, *, scale=1.0):
         return result
     # Bound the workspace for coordinate differences. Scaling by the largest
     # component makes the norm homogeneous even when its square is out of range.
-    rows = max(1, (1 << 17) // y.size)
+    rows = _distance_tile_rows(y.size)
     with np.errstate(over="ignore", under="ignore"):
+        # Keep the two coordinates contiguous for hypot. Reuse the output
+        # tile for the first difference and one scratch tile for the second.
+        planar = x.shape[1] == 2 and scale == 1
+        scratch = np.empty((min(len(x), rows), len(y))) if planar else None
         for start in range(0, len(x), rows):
+            if planar:
+                block = result[start : start + rows]
+                points = x[start : start + rows]
+                dy = scratch[: len(block)]
+                np.subtract(points[:, 0, None], y[:, 0], out=block)
+                np.subtract(points[:, 1, None], y[:, 1], out=dy)
+                np.hypot(block, dy, out=block)
+                continue
             points = x[start : start + rows, None, :]
             delta = _scaled_difference(points, y, scale) if scale < 1 else points - y
             multiplier = 1.0 if scale < 1 else scale
@@ -107,7 +148,8 @@ def _direction_projection(x, y, directions, *, second=False):
 def pairwise_squared_euclidean_distance(X, Y) -> np.ndarray:
     """Squared distances between rows of X and Y in binary64."""
     x, y = _point_pair(X, Y)
-    return _squared_distance(x, y)
+    with np.errstate(over="ignore", under="ignore"):
+        return _squared_distance(x, y)
 
 
 def pairwise_euclidean_distance(X, Y) -> np.ndarray:
