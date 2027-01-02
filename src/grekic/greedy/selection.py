@@ -16,7 +16,7 @@ from ..utils.validation import (
 
 @dataclass(frozen=True)
 class PointSelectionResult:
-    """One selected observation, in scoring units.
+    """One selected candidate, in solve units.
 
     Scores and beta can be omitted by custom rules. The argument order
     preserves the original seven-positional-argument constructor.
@@ -35,7 +35,7 @@ class PointSelectionResult:
             raise TypeError("abs_residual, power and rule_name are required.")
 
 
-class BasePointSelectionRule(ABC):
+class SelectionRule(ABC):
     """Interface for choosing one unselected candidate, independent of fitting."""
 
     @property
@@ -62,7 +62,7 @@ class NoEligibleCandidateError(ValueError):
 
 
 @dataclass(frozen=True)
-class BetaGreedyPointSelectionRule(BasePointSelectionRule):
+class BetaGreedyPointSelectionRule(SelectionRule):
     """Maximize abs(r)**beta * P**(1-beta), or abs(r)/P for beta=inf.
 
     Rules with beta > 1 require positive power, even with explicit numerical
@@ -81,7 +81,9 @@ class BetaGreedyPointSelectionRule(BasePointSelectionRule):
         if isinstance(beta, (float, np.floating)) and beta == np.inf:
             object.__setattr__(self, "beta", float("inf"))
         else:
-            object.__setattr__(self, "beta", validate_nonnegative_float(beta, name="beta"))
+            object.__setattr__(
+                self, "beta", validate_nonnegative_float(beta, name="beta")
+            )
         for name in ("power_floor", "residual_floor"):
             value = getattr(self, name)
             if value is not None:
@@ -99,7 +101,7 @@ class BetaGreedyPointSelectionRule(BasePointSelectionRule):
     def to_dict(self) -> dict:
         return {
             "rule_name": self.rule_name,
-            "beta": "inf" if np.isinf(self.beta) else self.beta,
+            "beta": self.beta,
             "power_floor": self.power_floor,
             "residual_floor": self.residual_floor,
         }
@@ -122,14 +124,22 @@ class BetaGreedyPointSelectionRule(BasePointSelectionRule):
             )
         idx, score, log_score = self._rank(a, p, mask)
         return PointSelectionResult(
-            idx, score, log_score, float(a[idx]), float(p[idx]), self.rule_name, self.beta
+            idx,
+            score,
+            log_score,
+            float(a[idx]),
+            float(p[idx]),
+            self.rule_name,
+            self.beta,
         )
 
     def _rank(self, a, p, mask):
         """Finite nonnegative scoring vectors, aligned mask, at least one free row."""
         if self.beta in (0.0, 1.0):
-            values, floor = (p, self.power_floor) if self.beta == 0 else (a, self.residual_floor)
-            # Most previous pivots already have zero power and tiny residuals.
+            values, floor = (
+                (p, self.power_floor) if self.beta == 0 else (a, self.residual_floor)
+            )
+            # Previously selected rows already have zero power and tiny residuals.
             # Only materialize masked scores when the first maximum is excluded.
             idx = int(values.argmax())
             if mask[idx]:
@@ -175,8 +185,14 @@ class BetaGreedyPointSelectionRule(BasePointSelectionRule):
         peak = logs.max()
         # A losing candidate may have an unrepresentably negative log.
         # Only a true zero can be reported with log_score = -inf.
-        if np.isnan(peak) or peak == np.inf or (peak == -np.inf and np.any((x > 0) & (y > 0))):
-            raise ValueError("Winning log-score exceeds the supported floating-point range.")
+        if (
+            np.isnan(peak)
+            or peak == np.inf
+            or (peak == -np.inf and np.any((x > 0) & (y > 0)))
+        ):
+            raise ValueError(
+                "Winning log-score exceeds the supported floating-point range."
+            )
         # Break only actual floating-point ties. The preference uses the
         # original power, including when a scoring floor is active.
         i = int(logs.argmax())
@@ -201,17 +217,21 @@ class BetaGreedyPointSelectionRule(BasePointSelectionRule):
             if b < 1:
                 # Scale by the larger input to keep the mean in range.
                 hi, lo, weight = (x, y, 1 - b) if x > y else (y, x, b)
-                ratio = lo / hi
-                if ratio >= np.finfo(float).tiny:
-                    return hi * ratio**weight
-                # A tiny ratio may have lost all significant digits.
-                return x**b * y ** (1 - b)
+                # On opposite sides of one the two powers are already
+                # bounded and need no scaling by a potentially extreme ratio.
+                if lo < 1.0 < hi:
+                    return x**b * y ** (1 - b)
+                return hi * (lo / hi) ** weight
             if log_ratio is not None:
                 # Near unity, rounding x/y before exponentiation can turn
                 # a finite near-maximum score into an overflow.
                 if b <= 2:
                     return x + x * np.expm1((b - 1) * log_ratio)
                 return np.exp(log_score)
+            if x < 1 < y:
+                # Both factors are bounded. Forming x/y first can lose the
+                # significant bits of a representable score.
+                return x**b * y ** (1 - b)
             if b > 2 and 1 < x < y:
                 half = (x / y) ** ((b - 1) / 2)
                 return (x * half) * half
@@ -227,21 +247,29 @@ def point_selection_rule_from_config(
     """Construct a beta-greedy selection rule from a stable config key."""
     key = str(rule).strip().lower()
     if key == "p_greedy":
-        return BetaGreedyPointSelectionRule(beta=0.0, rule_name_override="p_greedy", **kwargs)
+        return BetaGreedyPointSelectionRule(
+            beta=0.0, rule_name_override="p_greedy", **kwargs
+        )
     if key == "f_times_p_greedy":
         return BetaGreedyPointSelectionRule(
             beta=0.5, rule_name_override="f_times_p_greedy", **kwargs
         )
     if key == "f_greedy":
-        return BetaGreedyPointSelectionRule(beta=1.0, rule_name_override="f_greedy", **kwargs)
+        return BetaGreedyPointSelectionRule(
+            beta=1.0, rule_name_override="f_greedy", **kwargs
+        )
     if key == "f_over_p_greedy":
         return BetaGreedyPointSelectionRule(
             beta=np.inf, rule_name_override="f_over_p_greedy", **kwargs
         )
     if key == "beta_greedy":
         if beta is None:
-            raise ValueError("point_selection_rule_from_config('beta_greedy') requires beta=...")
-        return BetaGreedyPointSelectionRule(beta=beta, rule_name_override="beta_greedy", **kwargs)
+            raise ValueError(
+                "point_selection_rule_from_config('beta_greedy') requires beta=..."
+            )
+        return BetaGreedyPointSelectionRule(
+            beta=beta, rule_name_override="beta_greedy", **kwargs
+        )
     raise ValueError(
         f"Unsupported selection rule '{rule}'. "
         "Supported rules: p_greedy, f_times_p_greedy, f_greedy, f_over_p_greedy, beta_greedy."

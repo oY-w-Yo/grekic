@@ -1,2 +1,2 @@
 include docs/USAGE.md
-recursive-include tests *.py *.json *.md
+recursive-include tests *.py *.md

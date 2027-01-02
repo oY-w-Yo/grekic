@@ -109,7 +109,9 @@ def test_exact_largest_score_must_not_overflow(beta, k):
 
 
 def test_losing_underflow_does_not_hide_representable_winner():
-    winner = BetaGreedyPointSelectionRule(1e308).select([1.0, 0.1], [1.0, 1.0], [False, False])
+    winner = BetaGreedyPointSelectionRule(1e308).select(
+        [1.0, 0.1], [1.0, 1.0], [False, False]
+    )
     assert (winner.candidate_index, winner.score, winner.log_score) == (0, 1.0, 0.0)
 
 
@@ -241,13 +243,22 @@ def test_extreme_scale_selection_uses_log_score_for_comparison():
         ([1.0, 2.0], [1.0, 2.0], [0, 1], "bool"),
         ([1.0, 2.0], [1.0, 2.0], [True, True], "all candidates are already selected"),
     ],
-    ids=["shape", "negative-power", "nan-residual", "infinite-power", "mask-type", "all-selected"],
+    ids=[
+        "shape",
+        "negative-power",
+        "nan-residual",
+        "infinite-power",
+        "mask-type",
+        "all-selected",
+    ],
 )
 def test_candidate_selection_rejects_invalid_inputs(residual, power, mask, message):
     rule = point_selection_rule_from_config("p_greedy")
     with pytest.raises(ValueError, match=message):
         rule.select(
-            abs_residual=np.array(residual), power=np.array(power), selected_mask=np.array(mask)
+            abs_residual=np.array(residual),
+            power=np.array(power),
+            selected_mask=np.array(mask),
         )
 
 
@@ -290,3 +301,11 @@ def test_rule_and_result_are_frozen_dataclasses():
     assert hasattr(result, "log_score")
     with pytest.raises(FrozenInstanceError):
         result.candidate_index = 0
+
+
+def test_mixed_score_with_large_power_and_tiny_residual():
+    result = BetaGreedyPointSelectionRule(1.25).select(
+        [3.0 * 2.0**-576], [2.0**500], [False]
+    )
+    # 3**(5/4) times an exact binary scale.
+    np.testing.assert_allclose(result.score, 3**1.25 * 2.0**-845, atol=0, rtol=4e-16)

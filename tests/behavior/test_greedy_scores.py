@@ -49,7 +49,11 @@ def test_custom_integer_scores_keep_their_order(kind, scalar):
         def select(self, a, p, mask):
             i = int(np.flatnonzero(~mask)[0])
             return g.PointSelectionResult(
-                i, score=scalar(2**53 + 1 - i), abs_residual=a[i], power=p[i], rule_name=self.rule_name
+                i,
+                score=scalar(2**53 + 1 - i),
+                abs_residual=a[i],
+                power=p[i],
+                rule_name=self.rule_name,
             )
 
         def to_dict(self):
@@ -57,7 +61,11 @@ def test_custom_integer_scores_keep_their_order(kind, scalar):
 
     x = np.eye(2)
     model, data = solver_for_values(
-        kind, x, [1.0, 2.0], kernel=FeatureKernel(), rule=Sequence(),
+        kind,
+        x,
+        [1.0, 2.0],
+        kernel=FeatureKernel(),
+        rule=Sequence(),
         model_selection_rule=g.BestScoreModelSelectionRule("selection_score"),
     )
     model.fit(*data)
@@ -83,12 +91,15 @@ def test_finite_score_near_float_max(kind, beta):
         x, p, b = map(Decimal.from_float, (y, floor, beta))
         expected = float(x**b * p ** (1 - b))
     model, data = solver_for_values(
-        kind, [[0.0]], [y], rule=BetaGreedyPointSelectionRule(beta, power_floor=floor),
+        kind,
+        [[0.0]],
+        [y],
+        rule=BetaGreedyPointSelectionRule(beta, power_floor=floor),
         model_selection_rule=g.BestScoreModelSelectionRule("selection_score"),
     )
     model.fit(*data)
     assert model.history_.records[0].selection_score == expected
-    assert model.result_summary()["training_history"][0]["selection_score"] == expected
+    assert model.result_summary()["history"][0]["selection_score"] == expected
 
 
 @pytest.mark.parametrize("beta", [65 / 64, 65 / 128, 65.0, 1 / 128])
@@ -122,7 +133,7 @@ def test_small_positive_beta_breaks_a_power_tie_with_residual():
     assert BetaGreedyPointSelectionRule(0.0).select(*args).candidate_index == 0
 
 
-@pytest.mark.parametrize("scale", ["raw", "normalize_selection_only", "normalize_conditions"])
+@pytest.mark.parametrize("scale", ["raw", "normalize_conditions"])
 def test_history_uses_actual_scoring_units(scale):
     class Report(g.BetaGreedyPointSelectionRule):
         def select(self, a, p, mask):
@@ -130,19 +141,12 @@ def test_history_uses_actual_scoring_units(scale):
             mask[:] = True
             return g.PointSelectionResult(0, 0.0, -np.inf, -7.0, np.nan, "custom")
 
-    data = g.CollocationData(
-        (
-            g.FunctionalConditions(
-                "d", [[0.0], [1.0]], [6.0, 1.0], g.DirectionalDerivativeFunctional([[2.0], [1.0]])
-            ),
-        )
-    )
     solver = g.GreKCollocator(
-        g.GeneralizedKernelEvaluator(g.GaussianKernel(gamma=0.5)),
+        g.GaussianKernel(gamma=0.5),
         Report(1.0),
         1,
-        **({} if scale == "raw" else {scale: True}),
-    ).fit(data)
+        normalize_conditions=scale == "normalize_conditions",
+    ).fit([[0.0], [1.0]], g.Operator(gradient=[[2.0], [1.0]]), [6.0, 1.0])
     row = solver.history_.records[0]
     assert row.selected_abs_residual == (6 if scale == "raw" else 3)
     assert row.selected_power == (2 if scale == "raw" else 1)
@@ -151,7 +155,8 @@ def test_history_uses_actual_scoring_units(scale):
 
 
 @pytest.mark.parametrize(
-    "p,y", [([25.0, 1.0], [5.0, 1.0]), ([49.0, np.nextafter(3249.0, math.inf)], [7.0, 57.0])]
+    "p,y",
+    [([25.0, 1.0], [5.0, 1.0]), ([49.0, np.nextafter(3249.0, math.inf)], [7.0, 57.0])],
 )
 @pytest.mark.parametrize("field", ["selection_score", "selection_log_score"])
 def test_close_scores_use_the_requested_record(p, y, field):
@@ -171,7 +176,7 @@ def test_close_scores_use_the_requested_record(p, y, field):
 
 def test_score_selection_uses_the_configured_scale():
     model, data = solver_for_values(
-        "normalize_selection_only",
+        "normalize_conditions",
         np.diag([4.0, 1.0]),
         [2, 1],
         kernel=FeatureKernel(),
@@ -210,7 +215,11 @@ def test_small_ratio_factor_does_not_change_retained_prefix(metric):
     [
         (2.0**52, [1.5, 3.5], [np.nextafter(1.5, np.inf), 3.5]),
         (3.45e18, [1.25, 2.25], np.nextafter([1.25, 2.25], 0.0)),
-        (7.0e18, [1.5 * 2.0**500, 2.0**450], np.nextafter([1.5 * 2.0**500, 2.0**450], 0.0)),
+        (
+            7.0e18,
+            [1.5 * 2.0**500, 2.0**450],
+            np.nextafter([1.5 * 2.0**500, 2.0**450], 0.0),
+        ),
     ],
 )
 @pytest.mark.parametrize("field", ["selection_score", "selection_log_score"])
@@ -237,9 +246,14 @@ def test_large_exponents_preserve_representable_scores_and_retained_model(
     )
     model.fit(*data)
     records = model.history_.records
-    assert [r.selected_candidate_index for r in records] == list(np.argsort(scores)[::-1])
+    assert [r.selected_candidate_index for r in records] == list(
+        np.argsort(scores)[::-1]
+    )
     np.testing.assert_allclose(
-        [r.selection_score for r in records], sorted(scores, reverse=True), rtol=1.0e-12, atol=0.0
+        [r.selection_score for r in records],
+        sorted(scores, reverse=True),
+        rtol=1.0e-12,
+        atol=0.0,
     )
     assert model.retained_iteration_ == 2
     np.testing.assert_allclose(model.predict(np.diag(powers)), targets, rtol=1.0e-14)

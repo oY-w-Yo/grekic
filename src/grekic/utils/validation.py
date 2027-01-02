@@ -18,48 +18,6 @@ from math import isfinite
 import numpy as np
 
 
-def _immutable_copy(array):
-    """Use a bytes owner so writeability cannot be restored through ndarray.base."""
-    order = "F" if array.flags.f_contiguous else "C"
-    owner = array
-    # Protocol 4 can restore a writable ndarray even with a bytes owner.
-    # Share a buffer only if every reachable array header is read-only.
-    while isinstance(owner, np.ndarray) and not owner.flags.writeable:
-        owner = owner.base
-    if isinstance(owner, bytes):
-        return array.view()
-    return np.frombuffer(array.tobytes(order=order), dtype=array.dtype).reshape(
-        array.shape, order=order
-    )
-
-
-class _ArrayView:
-    """Dataclass field returning a fresh header over immutable storage.
-
-    The WRITEABLE flag protects elements, not the shape and dtype of the
-    ndarray object. Keep those headers local to each caller. Scalars and
-    callable coefficients pass through unchanged.
-    """
-
-    def __set_name__(self, owner, name):
-        self.name = name
-
-    def __get__(self, obj, owner=None):
-        if obj is None:
-            # Required dataclass field without a class-level default.
-            raise AttributeError(self.name)
-        value = vars(obj)[self.name]
-        return value.view() if isinstance(value, np.ndarray) else value
-
-    def __set__(self, obj, value):
-        vars(obj)[self.name] = value
-
-
-# =============================================================================
-# Array converters (as_*)
-# =============================================================================
-
-
 def _contains_boolean(values):
     """Catch booleans before a heterogeneous Python sequence promotes to float."""
     if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
@@ -69,7 +27,7 @@ def _contains_boolean(values):
     )
 
 
-def _as_finite_float_array(values, *, name: str) -> np.ndarray:
+def as_float_array(values, *, name: str) -> np.ndarray:
     """Check the input type before casting so imaginary parts are never lost."""
     if type(values) is np.ndarray and values.dtype == np.float64:
         arr = values
@@ -78,15 +36,36 @@ def _as_finite_float_array(values, *, name: str) -> np.ndarray:
         if raw.dtype.kind not in "iuf" or (
             type(values) is not np.ndarray and _contains_boolean(values)
         ):
-            raise ValueError(f"{name} must contain real numeric values, got {raw.dtype}.")
+            raise ValueError(
+                f"{name} must contain real numeric values, got {raw.dtype}."
+            )
         arr = raw.astype(float, copy=False)
+    return arr
+
+
+def check_shape(values, shape, *, name):
+    if values.shape != shape:
+        raise ValueError(f"{name} must have shape {shape}, got {values.shape}.")
+
+
+def check_dimension(points, dim, *, name):
+    if points.shape[1] != dim:
+        raise ValueError(f"{name} must have dimension {dim}, got {points.shape[1]}.")
+
+
+def check_finite(arr, *, name):
     if not np.isfinite(arr).all():
         raise ValueError(f"{name} must contain only finite values.")
+
+
+def _as_finite_float_array(values, *, name):
+    arr = as_float_array(values, name=name)
+    check_finite(arr, name=name)
     return arr
 
 
 def as_valid_point_matrix(X, *, name: str) -> np.ndarray:
-    """Accept an empty query set but require positive ambient dimension."""
+    """Accept an empty evaluation set but require positive ambient dimension."""
     arr = _as_finite_float_array(X, name=name)
     if arr.ndim != 2 or not arr.shape[1]:
         raise ValueError(
@@ -102,7 +81,9 @@ def _as_1d_finite_array(values, *, name: str) -> np.ndarray:
     """Return a one-dimensional finite real array."""
     arr = _as_finite_float_array(values, name=name)
     if arr.ndim != 1:
-        raise ValueError(f"{name} must be a one-dimensional array; got shape {arr.shape}.")
+        raise ValueError(
+            f"{name} must be a one-dimensional array; got shape {arr.shape}."
+        )
     return arr
 
 
@@ -110,7 +91,9 @@ def _as_1d_bool_array(values, *, name: str) -> np.ndarray:
     """Return ``values`` as a one-dimensional bool array."""
     arr = np.asarray(values)
     if arr.ndim != 1:
-        raise ValueError(f"{name} must be a one-dimensional array; got shape {arr.shape}.")
+        raise ValueError(
+            f"{name} must be a one-dimensional array; got shape {arr.shape}."
+        )
     if arr.dtype != np.bool_:
         raise ValueError(f"{name} must be a bool array.")
     return arr
@@ -120,7 +103,11 @@ def _as_1d_integer_array(values, *, name: str) -> np.ndarray:
     """Return ``values`` as a one-dimensional integer array."""
     # A mix of uint64 and Python integers can promote to float64. Validate
     # before coercion, while both the types and exact indices are available.
-    if isinstance(values, Sequence) and not isinstance(values, (str, bytes)) and len(values):
+    if (
+        isinstance(values, Sequence)
+        and not isinstance(values, (str, bytes))
+        and len(values)
+    ):
         if not all(_is_integer(v) for v in values):
             raise ValueError(f"{name} must be a one-dimensional integer array.")
         try:
@@ -129,7 +116,9 @@ def _as_1d_integer_array(values, *, name: str) -> np.ndarray:
             raise IndexError(f"{name} must fit in a signed index.") from exc
     arr = np.asarray(values)
     if arr.ndim != 1:
-        raise ValueError(f"{name} must be a one-dimensional array; got shape {arr.shape}.")
+        raise ValueError(
+            f"{name} must be a one-dimensional array; got shape {arr.shape}."
+        )
     if arr.dtype.kind not in "iu" or _contains_boolean(values):
         raise ValueError(f"{name} must be an integer array.")
     if arr.dtype.kind == "u" and arr.size and int(arr.max()) > np.iinfo(int).max:
@@ -145,7 +134,8 @@ def _as_1d_integer_array(values, *, name: str) -> np.ndarray:
 def _is_integer(value):
     """NumPy treats timedelta64 as an integer, but it is a duration."""
     return type(value) is int or (
-        isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.timedelta64))
+        isinstance(value, (int, np.integer))
+        and not isinstance(value, (bool, np.timedelta64))
     )
 
 
@@ -163,15 +153,6 @@ def validate_nonnegative_float(value: float, *, name: str) -> float:
     if value < 0.0:
         raise ValueError(f"{name} must be non-negative; got {value!r}.")
     return value
-
-
-def _divide_by_scales(values, scales, *, name):
-    """Divide by validated positive scales. Small nonzero subnormals are valid."""
-    with np.errstate(over="ignore", under="ignore"):
-        result = values / scales
-    if not np.isfinite(result).all() or np.any((result == 0) & (values != 0)):
-        raise FloatingPointError(f"{name} outside the nonzero float64 range during scaling.")
-    return result
 
 
 def validate_index_range(index: int, *, lo: int, hi: int, name: str) -> int:
@@ -210,3 +191,11 @@ def _checked_result(value, shape, name="Kernel"):
     if not np.isfinite(result).all():
         raise ValueError(f"{name} returned non-finite values.")
     return result
+
+
+def annotate_error(exc, message):
+    """Attach calculation context without changing the exception type."""
+    if hasattr(exc, "add_note"):
+        exc.add_note(message)
+    else:
+        exc.args = (f"{message}: {exc}",)

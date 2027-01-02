@@ -1,131 +1,100 @@
-"""Common lifecycle and reporting for the two public solver front ends."""
+"""Shared solver configuration, publication and persistence."""
 
 from __future__ import annotations
 
-import math
 import pickle
-import time
 import warnings
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import KW_ONLY, dataclass, field, fields
+from functools import wraps
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import perf_counter
 
-import numpy as np
-
-from .expansion import NewtonBasis, NewtonExpansion
-from .greedy.history import _residual_metrics
+from .greedy.fitting import validate_stopping
+from .greedy.model_selection import BestScoreModelSelectionRule
 from .utils._json import json_summary
-from .utils.validation import validate_nonnegative_float, validate_positive_int
+from .utils.validation import (
+    annotate_error,
+    as_valid_point_matrix,
+    check_dimension,
+    validate_positive_int,
+)
 
 
-def _verification_metrics(record, prefix, newton, representer, delta):
-    discrepancy = _residual_metrics(delta)
-    return {
-        "recorded": {key: record[prefix + key] for key in ("residual_rmse", "residual_max")},
-        "newton": _residual_metrics(newton),
-        "representer": _residual_metrics(representer),
-        "discrepancy_rmse": discrepancy["residual_rmse"],
-        "discrepancy_max": discrepancy["residual_max"],
-        "discrepancy_argmax": int(np.argmax(np.abs(delta))),
-    }
+def _fit_once(fit):
+    """Keep callbacks and custom rules from publishing a second fit."""
+
+    @wraps(fit)
+    def guarded(self, *args, **kwargs):
+        if self.is_fitted_:
+            raise RuntimeError("Already fitted. Use a new solver for another fit.")
+        if getattr(self, "_fitting", False):
+            raise RuntimeError("A fit is already in progress on this solver.")
+        self._fitting = True
+        try:
+            return fit(self, *args, **kwargs)
+        finally:
+            del self._fitting
+
+    return guarded
 
 
-def _stats(values, *, include_values=True):
-    values = np.asarray(values, dtype=float)
-    # Scaling the sample before sorting loses small central values. Only
-    # scale the norm, and halve first only if the central sum overflows.
-    lo, hi = (values.size - 1) // 2, values.size // 2
-    ordered = np.partition(values, (lo, hi))
-    a, b = float(ordered[lo]), float(ordered[hi])
-    pair = a + b
-    median = pair / 2 if math.isfinite(pair) else a / 2 + b / 2
-    scale = np.max(np.abs(values))
-    try:
-        mean = math.fsum(values) / values.size
-    except OverflowError:
-        # A finite mean need not have a representable sum.
-        mean = (math.fsum(values / scale) / values.size) * scale
-    with np.errstate(under="ignore", over="ignore"):
-        norm = np.linalg.norm(values / scale) * scale if scale else 0.0
-    stats = dict(
-        count=values.size,
-        min=values.min(),
-        max=values.max(),
-        mean=mean,
-        median=median,
-        l2_norm=norm,
-        linf_norm=scale,
-    )
-    if include_values:
-        stats["values"] = values.tolist()
-    return stats
-
-
+@dataclass(eq=False, repr=False)
 class _Solver:
-    """Shared public operations; each subclass owns its data and query backend."""
-
-    _compact_fields = ()
-    _config_names = ()
-    _size_key = ""
-    _limits = ("residual_tol", "residual_max_tol", "power_max_tol")
-    _result_fields = frozenset(
-        {
-            "is_fitted_",
-            "n_selected_",
-            "n_selected_full_",
-            "retained_iteration_",
-            "history_",
-            "stop_reason_",
-        }
+    kernel: object
+    selection_rule: object
+    _: KW_ONLY
+    model_selection_rule: object = field(
+        default_factory=lambda: BestScoreModelSelectionRule(rule_name="keep_best_rmax")
     )
+    power_tol: float = 1e-14
+    residual_tol: float = 0.0
+    residual_max_tol: float = 0.0
+    power_max_tol: float = 0.0
+    stopping_mode: str = "all"
+    retain_fit_state: bool = False
+    verbose: bool = False
+    report_every: int = 10
+
+    def __post_init__(self):
+        self._check_options()
+
+    @property
+    def is_fitted_(self):
+        return "_selected_kernel_coefficients" in vars(self)
 
     def __repr__(self):
-        # Compact pickles omit strategy objects and the original training data.
-        name = type(self).__name__
-        if not self.is_fitted_:
-            return f"{name}(not fitted)"
-        return f"{name}(n_selected={self.n_selected_}, stop_reason={self.stop_reason_!r})"
+        status = f"n_selected={self.n_selected_}" if self.is_fitted_ else "not fitted"
+        return f"{type(self).__name__}({status})"
 
     def __setattr__(self, name, value):
-        if name in self._result_fields and self.__dict__.get("is_fitted_"):
-            raise AttributeError(f"{name} is a read-only fit result.")
+        if name == "kernel" and (self.is_fitted_ or getattr(self, "_fitting", False)):
+            raise AttributeError("Cannot replace the fitted kernel.")
         super().__setattr__(name, value)
 
-    def __delattr__(self, name):
-        if name in self._result_fields and self.is_fitted_:
-            raise AttributeError(f"{name} is a read-only fit result.")
-        super().__delattr__(name)
-
-    def _numeric_options(self):
-        budget_name = self._config_names[0]
-        values = {budget_name: validate_positive_int(getattr(self, budget_name), name=budget_name)}
-        for key in ("power_tol", *self._limits):
-            values[key] = validate_nonnegative_float(getattr(self, key), name=key)
-        return values
-
-    def _initialize(self):
-        for key, value in self._numeric_options().items():
-            setattr(self, key, value)
-        self._check_options()
-        self.n_selected_ = self.n_selected_full_ = 0
-        self.stop_reason_ = "not_fitted"
-        self.is_fitted_ = False
-        self._predict_wall_time_sec = None
-        self._predict_n_points = None
-
-    def _start(self):
-        if self.is_fitted_:
-            raise RuntimeError("Already fitted. Create a new solver for another fit.")
-        return time.perf_counter()
-
     def _check_options(self):
-        for key in ("retain_fit_state", *self._switches):
-            if type(getattr(self, key)) is not bool:
-                raise TypeError(f"{key} must be a bool.")
-        if not isinstance(self.stopping_mode, str) or self.stopping_mode not in ("all", "any"):
-            raise ValueError("stopping_mode must be 'all' or 'any'.")
-        for key in ("point_selection_rule", "model_selection_rule"):
+        validate_positive_int(getattr(self, self._budget), name=self._budget)
+        validate_positive_int(self.report_every, name="report_every")
+        validate_stopping(
+            self.power_tol,
+            self.residual_tol,
+            self.residual_max_tol,
+            self.power_max_tol,
+            self.stopping_mode,
+        )
+        for key in ("retain_fit_state", "verbose", "normalize_conditions"):
+            if type(getattr(self, key, False)) is not bool:
+                raise ValueError(f"{key} must be a bool.")
+        required = (
+            ("diagonal", "eval")
+            if self._budget == "max_centers"
+            else ("op_diagonal", "op_eval", "check_collocation_order")
+        )
+        for method in ("to_dict", *required):
+            if not callable(getattr(self.kernel, method, None)):
+                raise TypeError(f"kernel must provide {method}.")
+        for key in ("selection_rule", "model_selection_rule"):
             rule = getattr(self, key)
             if not (
                 isinstance(getattr(rule, "rule_name", None), str)
@@ -134,78 +103,127 @@ class _Solver:
             ):
                 raise TypeError(f"{key} must provide rule_name, select and to_dict.")
 
-    def _prepare_fit(self, kernel, preselected_indices):
-        """Snapshot the same effective values for fitting and reporting."""
+    def _prepare_fit(self, preselected_indices, observer):
+        started = perf_counter()
         self._check_options()
-        config = {name: getattr(self, name) for name in self._config_names}
-        config.update(self._numeric_options())
-        config.update(retain_fit_state=self.retain_fit_state, stopping_mode=self.stopping_mode)
-        point, model = self.point_selection_rule, self.model_selection_rule
-        options = dict(
-            **{
-                name: config[name]
-                for name in ("retain_fit_state", "power_tol", "stopping_mode", *self._limits)
-            },
-            point_selection_rule=point,
-            model_selection_rule=model,
-            preselected_indices=preselected_indices,
-            max_terms=config[self._config_names[0]],
-        )
-        config.update(
-            kernel=kernel.to_dict(),
-            point_selection=point.to_dict(),
-            model_selection=model.to_dict(),
-        )
-        return deepcopy(config), options
-
-    def _publish(self, started, config, result, expansion, data, **attributes):
-        data_summary = deepcopy(data.to_dict())
-        self.__dict__.update(
-            **attributes,
-            _fit_config=config,
-            _data_summary=data_summary,
-            _expansion=expansion,
-            _retained_state=result.retained_state,
-            history_=result.history,
-            stop_reason_=result.stop_reason,
-            retained_iteration_=result.retained_iteration,
-            n_selected_=result.n_selected,
-            n_selected_full_=result.n_terminal,
-            _n_initial=result.n_initial,
-            _initial_quality=result.initial_quality,
-            _terminal_quality=result.terminal_quality,
-            _retained_quality=result.retained_quality,
-            _fit_time_sec=time.perf_counter() - started,
-            is_fitted_=True,
-        )
-
-    def _require_fitted(self, method_name):
-        if not self.is_fitted_:
-            raise RuntimeError(f"{type(self).__name__}.{method_name} called before fit().")
-
-    def _retention_requested(self):
-        if hasattr(self, "_fit_config"):
-            return self._fit_config["retain_fit_state"]
-        # Older compact archives have only the public switch.
-        return getattr(self, "_retained_at_fit", getattr(self, "retain_fit_state", False))
-
-    def _require_fit_state(self, attr_name):
-        self._require_fitted(attr_name)
-        if not self._retention_requested():
-            raise RuntimeError(f"{attr_name} requires retain_fit_state=True before fit().")
-        if getattr(self, "_retained_state", None) is None:
-            raise RuntimeError(
-                f'{attr_name} unavailable in a compact file. Save the original with mode="full".'
+        if observer is not None and not callable(observer):
+            raise TypeError("step_observer must be callable.")
+        config = {f.name: getattr(self, f.name) for f in fields(self)}
+        options = {
+            k: v
+            for k, v in config.items()
+            if k
+            not in (
+                "kernel",
+                self._budget,
+                "normalize_conditions",
+                "verbose",
+                "report_every",
             )
+        }
+        for key in ("kernel", "selection_rule", "model_selection_rule"):
+            config[key] = config[key].to_dict()
+        config = deepcopy(config)
+        if config["verbose"]:
+            print(f"{type(self).__name__}: fit started")
+
+            def report(row):
+                if row.iteration == 1 or row.iteration % config["report_every"] == 0:
+                    print(
+                        f"progress iteration={row.iteration} n_selected={row.n_selected} "
+                        f"residual_max={row.residual_max:.6g} power_max={row.power_max:.6g}"
+                    )
+                if observer is not None:
+                    observer(row)
+        else:
+            report = observer
+        options.update(
+            max_centers=config[self._budget],
+            step_observer=report,
+            preselected_indices=preselected_indices,
+        )
+        return started, config, options
+
+    def _publish(self, started, config, result, data, overview, **model):
+        try:
+            snapshot = deepcopy(data) if config["retain_fit_state"] else None
+            if config["verbose"]:
+                print(
+                    f"fit finished: {result.stop_reason}, n_selected={result.n_selected}"
+                )
+        except Exception as exc:
+            annotate_error(exc, f"fit publication, n_selected={result.n_terminal}")
+            raise
+        vars(self).update(
+            _fit_config=config,
+            _data=snapshot,
+            _overview=overview,
+            _state=result.retained_state,
+            _history=result.history,
+            _selected_indices=result.selected_indices,
+            _stop_reason=result.stop_reason,
+            _retained_iteration=result.retained_iteration,
+            _n_terminal=result.n_terminal,
+            _initial_quality=result.initial_quality
+            if result.retained_iteration == 0
+            else None,
+            _fit_time_sec=perf_counter() - started,
+            **model,
+        )
+        return self
+
+    def _require_fitted(self, name):
+        if not self.is_fitted_:
+            raise RuntimeError(f"Call fit before accessing {name}.")
+
+    def _require_state(self):
+        self._require_fitted("fit state")
+        if "_history" not in vars(self) and self._fit_config["retain_fit_state"]:
+            raise RuntimeError("The compact save omitted fit state. Use a full save.")
+        if getattr(self, "_state", None) is None:
+            raise RuntimeError("Fit state released. Fit with retain_fit_state=True.")
 
     @property
     def retained_state_(self):
-        """Read-only numerical state of the retained prefix."""
-        self._require_fit_state("retained_state_")
-        state = self._retained_state
-        # A separate header per access keeps shape and dtype edits local.
-        # The immutable backing storage (including the basis) is shared.
-        return replace(state)._freeze(state._n_initial)
+        self._require_state()
+        return self._state.slice_prefix(self._state.n_selected)
+
+    @property
+    def history_(self):
+        self._require_fitted("history")
+        if "_history" not in vars(self):
+            raise RuntimeError("The compact save omitted History. Use a full save.")
+        return self._history
+
+    @property
+    def selected_indices_(self):
+        self._require_fitted("selected_indices_")
+        return self._selected_indices.copy()
+
+    @property
+    def selected_kernel_coefficients_(self):
+        self._require_fitted("coefficients")
+        return self._selected_kernel_coefficients.copy()
+
+    @property
+    def n_selected_(self):
+        self._require_fitted("n_selected_")
+        return len(self._selected_kernel_coefficients)
+
+    @property
+    def stop_reason_(self):
+        self._require_fitted("stop_reason_")
+        return self._stop_reason
+
+    @property
+    def retained_iteration_(self):
+        self._require_fitted("retained_iteration_")
+        return self._retained_iteration
+
+    @property
+    def n_selected_terminal_(self):
+        self._require_fitted("n_selected_terminal_")
+        return self._n_terminal
 
     @property
     def fit_time_sec(self):
@@ -213,155 +231,102 @@ class _Solver:
         return self._fit_time_sec
 
     @property
-    def kernel_expansion_(self):
-        """The retained model in original, unnormalized representers."""
-        self._require_fitted("kernel_expansion_")
-        if not hasattr(self, "_expansion"):
-            self._expansion = self._legacy_expansion()
-        return self._expansion
+    def fit_config_(self):
+        self._require_fitted("fit_config_")
+        return deepcopy(self._fit_config)
 
-    def get_newton_expansion(self):
-        """Extract the retained Newton factor without recomputing the Gram matrix."""
-        return self._newton_for(self.retained_state_, self.kernel_expansion_._terms)
+    @property
+    def retained_quality_(self):
+        self._require_fitted("retained_quality_")
+        if "_quality" in vars(self):
+            return self._quality.copy()
+        if not self.retained_iteration_:
+            return self._initial_quality.copy()
+        return self.history_.records[self.retained_iteration_ - 1].quality()
 
-    def _newton_for(self, state, terms):
-        indices = state.selected_candidate_indices
-        lower = np.tril(state.basis_values[indices, :])
-        scales = self._basis_scales(len(indices))
-        basis = NewtonBasis(terms, lower, scales)
-        return NewtonExpansion(basis, state.newton_coefficients)
+    def _points(self, X):
+        self._require_fitted("evaluation")
+        points = as_valid_point_matrix(X, name="X")
+        check_dimension(points, self._dimension, name="X")
+        return points
 
-    def _representer_for(self, state, step):
-        if state.n_selected == self.n_selected_:
-            return self.kernel_expansion_
-        # A prefix solves its own triangular system. Truncating the final
-        # coefficients would generally give a different function.
-        terms = self.kernel_expansion_._terms
-        k = state.n_selected
-        try:
-            coeff = state.representer_coefficients()
-        except (FloatingPointError, ValueError) as exc:
-            raise type(exc)(f"Iteration {step} back substitution: {exc}") from exc
-        try:
-            return self._prefix_expansion(terms, k, coeff)
-        except FloatingPointError as exc:
-            raise FloatingPointError(f"Iteration {step} original scale restoration: {exc}") from exc
-
-    def verify_iteration(self, t: int):
-        """Re-evaluate both expansions on training observations at retained step t.
-
-        Requires retain_fit_state=True. The result is independent of the fit
-        history and prediction cache. Residuals are signed, in original units.
-        """
-        self._require_fit_state("verify_iteration")
-        state = self._retained_state.at_iteration(t)
-        step = int(t)
-        record = self.history_.records[step - 1].to_dict() if step else self._initial_quality
-        targets, evaluate, scales = self._verification_inputs()
-        if state.n_selected:
-            expansion = self._representer_for(state, step)
-            zr = evaluate(expansion)
-            zn = evaluate(self._newton_for(state, expansion._terms))
-        else:
-            zr = zn = np.zeros_like(targets)
-        with np.errstate(over="raise", invalid="raise"):
-            # Subtract predictions directly. Subtracting residuals can hide
-            # their difference when targets are much larger than both.
-            rn, rr, delta = targets - zn, targets - zr, zn - zr
-            prefix = "raw_" if scales is not None else ""
-            report = dict(
-                iteration=step,
-                n_selected=state.n_selected,
-                newton_residual=rn,
-                representer_residual=rr,
-                raw=_verification_metrics(record, prefix, rn, rr, delta),
-            )
-            if scales is not None:
-                report["normalized"] = _verification_metrics(
-                    record, "normalized_", rn / scales, rr / scales, delta / scales
-                )
-        return report
-
-    def _predict(self, points):
-        start = time.perf_counter()
-        values = self.kernel_expansion_.eval(points)
-        self._predict_wall_time_sec = time.perf_counter() - start
-        self._predict_n_points = len(values)
+    def _record_prediction(self, started, values):
+        self._prediction = {
+            "n_points": len(values),
+            "n_selected": self.n_selected_,
+            "predict_time_sec": perf_counter() - started,
+        }
         return values
 
     def predict_summary(self):
-        """Describe only the latest successful prediction."""
-        self._require_fitted("predict_summary")
-        if getattr(self, "_predict_wall_time_sec", None) is None:
-            raise RuntimeError("No prediction recorded. Call predict() before predict_summary().")
-        return {
-            "n_points": self._predict_n_points,
-            self._size_key: int(self.n_selected_),
-            "predict_wall_time_sec": self._predict_wall_time_sec,
-        }
+        if "_prediction" not in vars(self):
+            raise RuntimeError("Call predict before requesting prediction information.")
+        return self._prediction.copy()
+
+    @property
+    def predict_time_sec(self):
+        return self.predict_summary()["predict_time_sec"]
 
     def result_summary(self):
-        """Return a strict JSON-ready snapshot of the fit, including all steps."""
-        self._require_fitted("result_summary")
-        if not hasattr(self, "history_"):
-            raise RuntimeError(
-                'Compact pickle has no fit diagnostics. Save the original with mode="full".'
-            )
-        if not hasattr(self, "_fit_config"):
-            raise RuntimeError("Legacy model has no fit configuration snapshot for this summary.")
+        """Export recorded values without repeating numerical work."""
+        history = self.history_
+        retained = self.retained_quality_
+        terminal = history.records[-1].quality() if len(history) else retained
         return json_summary(
             {
-                "data": self._data_summary,
                 "solver_type": type(self).__name__,
+                "data": self._overview,
                 "config": self._fit_config,
-                "stop_reason": self.stop_reason_,
                 "fit_time_sec": self.fit_time_sec,
-                "initial_model": dict(n_selected=self._n_initial, quality=self._initial_quality),
-                "terminal_model": dict(
-                    n_selected=self.n_selected_full_, quality=self._terminal_quality
-                ),
-                "model": dict(**self._model_fields(), quality=self._retained_quality),
-                "training_history": self.history_.records_to_dicts(),
+                "stop_reason": self.stop_reason_,
+                "initial_model": {
+                    "n_selected": self.n_selected_terminal_ - len(history)
+                },
+                "terminal_model": {
+                    "n_selected": self.n_selected_terminal_,
+                    "quality": terminal,
+                },
+                "retained_model": {
+                    "iteration": self.retained_iteration_,
+                    "n_selected": self.n_selected_,
+                    "selected_indices": self._selected_indices,
+                    "kernel_coefficients": self._selected_kernel_coefficients,
+                    "quality": retained,
+                },
+                "history": history.records_to_dicts(),
             }
         )
 
     def __getstate__(self):
         state = vars(self).copy()
-        mode = state.pop("_pickle_mode", "default")
-        if not self.is_fitted_ or mode == "full":
+        if state.pop("_pickle_mode", "compact") == "full" or not self.is_fitted_:
             return state
-        state["_retained_at_fit"] = self._retention_requested()
-        for field in ("point_selection_rule", "model_selection_rule"):
-            if field in state:
-                state["_" + field + "_name"] = state[field].rule_name
-        keys = (
-            *self._compact_fields,
-            *self._config_names,
-            *self._limits,
-            "is_fitted_",
-            "retained_iteration_",
-            "n_selected_",
-            "n_selected_full_",
-            "_expansion",
-            "stop_reason_",
-            "_fit_time_sec",
-            "power_tol",
-            "retain_fit_state",
-            "_retained_at_fit",
-            "stopping_mode",
-            "_point_selection_rule_name",
-            "_model_selection_rule_name",
-        )
-        return {key: state[key] for key in keys if key in state}
+        if "_history" in state:
+            state["_quality"] = self.retained_quality_
+        for name in (
+            "_history",
+            "_data",
+            "_overview",
+            "_state",
+            "_prediction",
+            "_initial_quality",
+            "_scales",
+            "selection_rule",
+            "model_selection_rule",
+        ):
+            state.pop(name, None)
+        return state
 
-    def save(self, path, mode="default"):
+    def save(self, path, mode="compact"):
         """Save a fitted solver. Full files can be very large and very slow to write and load."""
         self._require_fitted("save")
-        if mode not in ("default", "full"):
-            raise ValueError("mode must be 'default' or 'full'.")
+        if mode not in ("compact", "full"):
+            raise ValueError("mode must be 'compact' or 'full'.")
         if mode == "full":
-            if not hasattr(self, "history_"):
-                raise RuntimeError("A compact file cannot restore the original full fit.")
+            if "_history" not in vars(self):
+                raise RuntimeError(
+                    "A compact file cannot restore the original full fit."
+                )
             warnings.warn(
                 "Full save and reload may be very slow and consume substantial "
                 "memory and disk space.",
@@ -373,14 +338,15 @@ class _Solver:
         view.__dict__.update(vars(self), _pickle_mode=mode)
         target = Path(path)
         # A failed pickle must not truncate an existing, usable model.
-        pending = NamedTemporaryFile(dir=target.parent, delete=False)
-        temporary = Path(pending.name)
+        temporary = None
         try:
-            with pending as stream:
+            with NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+                temporary = Path(stream.name)
                 pickle.dump(view, stream, protocol=pickle.HIGHEST_PROTOCOL)
             temporary.replace(target)
         finally:
-            temporary.unlink(missing_ok=True)
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     @classmethod
     def load(cls, path):

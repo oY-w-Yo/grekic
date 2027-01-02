@@ -10,12 +10,9 @@ from grekic import (
     GaussianKernel,
     GreKInterpolator,
     Matern32Kernel,
-    build_training_data,
     point_selection_rule_from_config,
 )
-from grekic.greedy import BestScoreModelSelectionRule
-from grekic.greedy.process import STOP_MAX_CENTERS
-from grekic.interpolation import GreedySolverState
+from grekic.greedy import BestScoreModelSelectionRule, GreedyState, run_greedy_process
 
 from ..factories import interpolator
 
@@ -23,7 +20,7 @@ from ..factories import interpolator
 def _solver(kernel, max_centers, rule="f_greedy"):
     return GreKInterpolator(
         kernel=kernel,
-        point_selection_rule=point_selection_rule_from_config(rule),
+        selection_rule=point_selection_rule_from_config(rule),
         max_centers=max_centers,
         power_tol=0.0,
     )
@@ -79,30 +76,24 @@ def test_full_center_grekic_matches_direct_kernel_solve_on_candidates():
 def test_selected_centers_unique_and_selected_residuals_decay_in_manual_loop():
     X = np.linspace(-1.0, 1.0, 6)[:, None]
     y = np.cos(np.pi * X[:, 0])
-    data = build_training_data(X, y)
     kernel = GaussianKernel(gamma=1.2)
-    selection_rule = point_selection_rule_from_config("f_greedy")
-    state = GreedySolverState.create(data, kernel, max_centers=data.n_training_points)
-    solver = GreKInterpolator(
-        kernel=kernel,
-        point_selection_rule=selection_rule,
-        max_centers=data.n_training_points,
+    state = GreedyState.from_initial_data(
+        targets=y, initial_power_candidates_sq=kernel.diagonal(X), max_centers=len(X)
     )
     selected_residual_after_update = []
-
-    for _ in range(data.n_training_points):
-        selected_mask = np.zeros(data.n_training_points, dtype=bool)
-        selected_mask[state.selected_candidate_indices[: state.n_selected]] = True
-        selection = selection_rule.select(
-            np.abs(state.residual),
-            np.sqrt(np.maximum(state.power_candidates_sq, 0.0)),
-            selected_mask,
-        )
-        _idx, _norm, _bv = solver._compute_new_basis_values(data, state, selection.candidate_index)
-        state.update(_idx, _norm, _bv)
-        selected_residual_after_update.append(abs(float(state.residual[selection.candidate_index])))
-
-    assert len(np.unique(state.selected_candidate_indices[: state.n_selected])) == state.n_selected
+    run_greedy_process(
+        state=state,
+        max_steps=len(X),
+        selection_rule=point_selection_rule_from_config("f_greedy"),
+        column=lambda j: kernel.eval(X, X[j : j + 1])[:, 0],
+        step_observer=lambda row: selected_residual_after_update.append(
+            abs(state.residual[row.selected_candidate_index])
+        ),
+    )
+    assert (
+        len(np.unique(state.selected_candidate_indices[: state.n_selected]))
+        == state.n_selected
+    )
     assert max(selected_residual_after_update) < 1e-10
     assert np.linalg.norm(state.residual) < 1e-10
 
@@ -117,8 +108,8 @@ def test_basic_fit_with_one_center_predicts_query_shape():
 
     assert solver.is_fitted_ is True
     assert solver.n_selected_ == 1
-    assert solver.n_selected_full_ == 1
-    assert solver.stop_reason_ == STOP_MAX_CENTERS
+    assert solver.n_selected_terminal_ == 1
+    assert solver.stop_reason_ == "max_centers"
     assert not hasattr(solver, "full_state_")
     assert solver.retained_state_ is not None
     assert solver.retained_iteration_ == solver.n_selected_
@@ -142,8 +133,8 @@ def test_full_interpolation_on_candidates():
 
     np.testing.assert_allclose(pred, y, rtol=0.0, atol=1e-10)
     assert solver.n_selected_ == len(X)
-    assert solver.stop_reason_ == STOP_MAX_CENTERS
-    assert solver.retained_iteration_ == solver.n_selected_full_
+    assert solver.stop_reason_ == "max_centers"
+    assert solver.retained_iteration_ == solver.n_selected_terminal_
     assert len(solver.history_) == solver.n_selected_
     residual_rmse = solver.history_.get_field_values("residual_rmse")
     assert residual_rmse.shape == (solver.n_selected_,)
@@ -171,9 +162,11 @@ def test_kernel_coefficient_prediction_matches_newton_basis_prediction():
     tolerance = 8 * np.finfo(float).eps * condition * np.linalg.norm(alpha)
     assert np.linalg.norm(solver.selected_kernel_coefficients_ - alpha) <= tolerance
     np.testing.assert_array_equal(solver.selected_centers_, centers)
-    np.testing.assert_allclose(solver.predict(X_query), kernel_pred, rtol=1e-11, atol=1e-12)
     np.testing.assert_allclose(
-        solver.get_newton_expansion().eval(X_query), kernel_pred, rtol=1e-11, atol=1e-12
+        solver.predict(X_query), kernel_pred, rtol=1e-11, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        solver.get_kernel_expansion().eval(X_query), kernel_pred, rtol=1e-11, atol=1e-12
     )
 
 
@@ -189,7 +182,8 @@ def test_pickled_solver_default_mode_keeps_only_prediction_fields():
     assert restored.is_fitted_ is True
     assert not hasattr(restored, "_retained_state") or restored._retained_state is None
     assert not hasattr(restored, "_training_data") or restored._training_data is None
-    assert not hasattr(restored, "history_")
+    with pytest.raises(RuntimeError):
+        _ = restored.history_
     assert hasattr(restored, "_selected_centers")
     assert hasattr(restored, "_selected_kernel_coefficients")
     assert restored.selected_centers_.shape == (restored.n_selected_, X.shape[1])
@@ -209,7 +203,8 @@ def test_pickled_solver_full_mode_preserves_all_state(tmp_path):
     with pytest.warns(RuntimeWarning, match="slow"):
         solver.save(path, mode="full")
     restored = type(solver).load(path)
-    assert not hasattr(pickle.loads(pickle.dumps(solver)), "history_")
+    with pytest.raises(RuntimeError):
+        _ = pickle.loads(pickle.dumps(solver)).history_
 
     X_query = np.linspace(-0.8, 0.8, 7)[:, None]
 
@@ -239,7 +234,10 @@ def test_best_score_model_selection_builds_retained_prefix_state():
     rmse = solver.history_.get_field_values("residual_rmse")
     expected_iteration = int(np.argmin(rmse) + 1)
     assert solver.retained_iteration_ == expected_iteration
-    assert solver.retained_state_.selected_candidate_indices.shape[0] == solver.retained_iteration_
+    assert (
+        solver.retained_state_.selected_candidate_indices.shape[0]
+        == solver.retained_iteration_
+    )
     assert solver.n_selected_ == solver.retained_iteration_
     assert solver.model_selection_rule.score_name == "residual_rmse"
 
@@ -254,11 +252,12 @@ def test_prediction_uses_retained_prefix_not_full_state():
     )
 
     solver.fit(X, y)
-    assert solver.retained_iteration_ < solver.n_selected_full_
+    assert solver.retained_iteration_ < solver.n_selected_terminal_
 
     X_query = np.array([[-0.5], [0.0], [0.5]])
     retained_pred = (
-        solver.kernel.eval(X_query, solver.selected_centers_) @ solver._selected_kernel_coefficients
+        solver.kernel.eval(X_query, solver.selected_centers_)
+        @ solver._selected_kernel_coefficients
     )
 
     np.testing.assert_allclose(solver.predict(X_query), retained_pred)
@@ -273,7 +272,7 @@ def test_default_retain_fit_state_false_releases_large_state_and_supports_summar
 
     assert solver.retain_fit_state is False
     for attr in ("retained_state_", "training_data_"):
-        with pytest.raises(RuntimeError, match="requires retain_fit_state=True"):
+        with pytest.raises(RuntimeError, match="retain_fit_state=True"):
             getattr(solver, attr)
 
     summary = solver.result_summary()

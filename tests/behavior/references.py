@@ -13,7 +13,9 @@ def solve_prefix(gram, targets, indices):
     K = gram[np.ix_(indices, indices)]
     c = np.linalg.solve(K, targets[indices])
     r = targets - gram[:, indices] @ c
-    p2 = gram.diagonal() - np.diag(gram[:, indices] @ np.linalg.solve(K, gram[indices, :]))
+    p2 = gram.diagonal() - np.diag(
+        gram[:, indices] @ np.linalg.solve(K, gram[indices, :])
+    )
     p2[indices] = 0.0
     return c, r, p2
 
@@ -34,7 +36,9 @@ def directional_difference(function, points, directions, h=1e-5):
     rows = []
     for x, direction in zip(points, directions):
         step = h * direction[None, :]
-        rows.append((function(x[None, :] + step)[0] - function(x[None, :] - step)[0]) / (2 * h))
+        rows.append(
+            (function(x[None, :] + step)[0] - function(x[None, :] - step)[0]) / (2 * h)
+        )
     return np.stack(rows)
 
 
@@ -45,5 +49,7 @@ def laplacian_difference(function, points, h=1e-4):
     for i in range(points.shape[1]):
         step = np.zeros_like(points)
         step[:, i] = h
-        result += (function(points + step) - 2 * center + function(points - step)) / (h * h)
+        result += (function(points + step) - 2 * center + function(points - step)) / (
+            h * h
+        )
     return result

@@ -1,4 +1,4 @@
-"""A3.4. Compare both representations directly with Gaussian derivatives."""
+"""D. Independent sums of translates or representers and A2–A3 evaluation paths."""
 
 import pickle
 
@@ -6,52 +6,89 @@ import numpy as np
 import pytest
 
 import grekic as g
-from grekic import (
-    GaussianKernel,
-    GeneralizedKernelEvaluator,
-    KernelExpansion,
-    NewtonBasis,
-    NewtonExpansion,
-    PartialDerivativeFunctional,
-    ValueFunctional,
-)
-from grekic.kernel import ObservationGroup, Observations
+from grekic import GaussianKernel, KernelExpansion, Operator
+from grekic.greedy import GreedyState
+from grekic.kernel import Kernel
 
 from ..kernels import FeatureKernel, quadratic_features
 
 
-def test_default_products_split_large_queries_and_preserve_rows(monkeypatch):
-    from grekic.kernel import kernels
+class Affine(Kernel):
+    """Use only the formulas needed for values and first derivatives."""
+
+    def eval(self, X, Y):
+        return 1 + X @ Y.T
+
+    def partial_derivative(self, X, Y, alpha, beta):
+        if alpha == (1,) and beta == (0,):
+            return np.broadcast_to(Y.T, (len(X), len(Y)))
+        return super().partial_derivative(X, Y, alpha, beta)
+
+
+@pytest.mark.parametrize("kind", ["points", "single", "multiple"])
+def test_inputs_and_public_arrays_do_not_alias_an_expansion(kind):
+    x = np.array([[1.0]])
+    c = np.array([2.0])
+    weights = np.array([1.0])
+    op = Operator(value=weights)
+    kernel = Affine()
+    if kind == "points":
+        model = KernelExpansion(kernel, x, c)
+        assert model.L is None
+    elif kind == "single":
+        model = KernelExpansion(kernel, x, c, op)
+    else:
+        model = KernelExpansion(
+            kernel,
+            (x, [[0.0], [2.0]]),
+            (c, [2.0, -1.0]),
+            (op, Operator(value=[1.0, 2.0])),
+        )
+    assert model.kernel is kernel
+    x[0, 0], c[0], weights[0] = 9.0, 3.0, 8.0
+    z = np.array([[1.0], [2.0], [1.0]])
+    slope = -2.0 if kind == "multiple" else 2.0
+    for stored in (model, pickle.loads(pickle.dumps(model))):
+        for item in (stored.X, stored.c):
+            array = item[0] if kind == "multiple" else item
+            array[:] = -100.0
+            array.shape = (1, 1)
+        if stored.L is not None:
+            operator = stored.L[0] if kind == "multiple" else stored.L
+            operator.value[:] = -1.0
+        np.testing.assert_array_equal(stored.eval(z), 2 + slope * z[:, 0])
+        np.testing.assert_array_equal(
+            stored.evaluate(z, Operator(gradient=[1.0])), np.full(3, slope)
+        )
+        assert not hasattr(stored, "predict")
+
+
+def test_default_products_split_columns_and_rows(monkeypatch):
+    from grekic.kernel import generalized_kernels
 
     calls = []
 
-    class Observed(FeatureKernel):
+    class Traced(FeatureKernel):
         def eval(self, X, Y):
             calls.append((len(X), len(Y)))
             return super().eval(X, Y)
 
-    # Exercise actual default dispatch at a small block budget.
-    monkeypatch.setattr(kernels, "_PRODUCT_ELEMENTS", 4)
-    centers = np.eye(2)
+    monkeypatch.setattr(generalized_kernels, "_PRODUCT_ELEMENTS", 4)
     x = np.arange(10.0).reshape(5, 2)
-    c = np.array([3.0, -1.0])
-    kernel = Observed()
-    ev = GeneralizedKernelEvaluator(kernel)
-    cols = Observations((ObservationGroup(ValueFunctional(), centers),))
-    for basis, expansion in (
-        (NewtonBasis.from_kernel(kernel, centers), KernelExpansion.from_kernel(kernel, centers, c)),
-        (
-            NewtonBasis.from_generalized_kernel(ev, cols),
-            KernelExpansion.from_generalized_kernel(ev, cols, c),
-        ),
-    ):
-        for model in (expansion, NewtonExpansion(basis, c)):
-            calls.clear()
-            np.testing.assert_array_equal(model.eval(x), x @ c)
-            assert calls and all(n * m <= 4 for n, m in calls)
+    for centers in (np.eye(2), np.arange(12.0).reshape(6, 2)):
+        c = np.arange(len(centers), dtype=float) + 1.0
+        for op in (None, Operator(value=1.0)):
+            series = KernelExpansion(Traced(), centers, c, op)
+            for evaluate in (
+                series.eval,
+                lambda z, model=series: model.evaluate(z, Operator(value=1.0)),
+            ):
+                calls.clear()
+                np.testing.assert_array_equal(evaluate(x), (x @ centers.T) @ c)
+                assert len(calls) > 1 and all(n * m <= 4 for n, m in calls)
 
 
-def test_empty_point_query_skips_external_kernel_after_dimension_validation():
+def test_empty_point_evaluation_skips_pairing_after_dimension_validation():
     class Nonempty(FeatureKernel):
         def eval(self, X, Y):
             assert len(X) and len(Y)
@@ -59,25 +96,25 @@ def test_empty_point_query_skips_external_kernel_after_dimension_validation():
 
     x = np.eye(2)
     solver = g.GreKInterpolator(
-        Nonempty(), g.BetaGreedyPointSelectionRule(0), 2,
-        g.KeepLastModelSelectionRule(), retain_fit_state=True,
+        Nonempty(),
+        g.BetaGreedyPointSelectionRule(0),
+        2,
+        model_selection_rule=g.KeepLastModelSelectionRule(),
+        retain_fit_state=True,
     ).fit(x, [1.0, 2.0])
-    newton = solver.get_newton_expansion()
-    for query in (solver.predict, solver.kernel_expansion_.eval, newton.eval, newton.basis.eval):
+    for evaluate in (solver.predict, solver.get_kernel_expansion().eval):
         with pytest.raises(ValueError):
-            query(np.empty((0, 3)))
-        assert query(x[:0]).shape == (0, *query(x).shape[1:])
-    solver.predict(x[:0])
+            evaluate(np.empty((0, 3)))
+        assert evaluate(x[:0]).shape == (0,)
     assert solver.predict_summary()["n_points"] == 0
 
 
 def test_nonempty_expansion_keeps_pair_requirements_of_zero_coefficients():
-    class Other(ValueFunctional):
-        pass
-
-    terms = Observations(tuple(ObservationGroup(f, [[0.0]]) for f in (ValueFunctional(), Other())))
-    series = KernelExpansion.from_generalized_kernel(
-        GeneralizedKernelEvaluator(GaussianKernel()), terms, [1.0, 0.0]
+    series = KernelExpansion(
+        FeatureKernel(),
+        ([[0.0]], [[0.0]]),
+        ([1.0], [0.0]),
+        (Operator(value=1), Operator(gradient=[1.0])),
     )
     assert series.eval(np.empty((0, 1))).shape == (0,)
     with pytest.raises(NotImplementedError):
@@ -87,38 +124,50 @@ def test_nonempty_expansion_keeps_pair_requirements_of_zero_coefficients():
 @pytest.mark.parametrize("reverse", [False, True])
 def test_value_and_derivative_representers_at_one_center(reverse):
     center = np.array([[0.0]])
-    derivative = PartialDerivativeFunctional((1,))
-    groups = (ObservationGroup(ValueFunctional(), center), ObservationGroup(derivative, center))
+    derivative = Operator(partials={(1,): 1})
+    operators = [Operator(value=1), derivative]
     order = [1, 0] if reverse else [0, 1]
-    obs = Observations(tuple(groups[i] for i in order))
-    evaluator = GeneralizedKernelEvaluator(GaussianKernel(gamma=1.0))
-    basis = NewtonBasis.from_generalized_kernel(evaluator, obs)
-    newton = NewtonExpansion(basis, np.array([1.0, np.sqrt(2.0)])[order])
-    ordinary = KernelExpansion.from_generalized_kernel(evaluator, obs, [1.0, 1.0])
-    center[:] = 100
+    model = KernelExpansion(
+        GaussianKernel(gamma=1.0),
+        (center, center),
+        ([1.0], [1.0]),
+        [operators[i] for i in order],
+    )
+    center[:] = 100.0
     x = np.array([-0.5, 0.3, 1.0, 0.0, 1.0])
-    g = np.exp(-x * x)
-    values = np.column_stack((g, np.sqrt(2.0) * x * g))[:, order]
-    gradients = np.column_stack((-2 * x * g, np.sqrt(2.0) * (1 - 2 * x * x) * g))[:, order]
-    X = x[:, None]
-    for b in (basis, pickle.loads(pickle.dumps(basis))):
-        np.testing.assert_allclose(b.eval(X), values, atol=2e-15, rtol=2e-15)
-        np.testing.assert_allclose(b.evaluate(derivative, X), gradients, atol=2e-15, rtol=2e-15)
-        assert b.eval(X[:0]).shape == (0, 2)
-    for model in (
-        ordinary,
-        newton,
-        pickle.loads(pickle.dumps(ordinary)),
-        pickle.loads(pickle.dumps(newton)),
-    ):
-        np.testing.assert_allclose(model.eval(X), g * (1 + 2 * x), rtol=2e-15, atol=2e-15)
+    z = x[:, None]
+    profile = np.exp(-x * x)
+    values = np.column_stack((profile, np.sqrt(2.0) * x * profile))[:, order]
+    derivatives = np.column_stack(
+        (-2 * x * profile, np.sqrt(2.0) * (1 - 2 * x * x) * profile)
+    )[:, order]
+    # The ordered family is orthogonal with norms 1 and sqrt(2).
+    G = np.diag(np.array([1.0, 2.0])[order])
+    state = GreedyState.from_initial_data(
+        targets=G.diagonal(), initial_power_candidates_sq=G.diagonal(), max_centers=2
+    )
+    for j in range(2):
+        state.update(j, G[:, j])
+    np.testing.assert_allclose(
+        state.newton_coefficients,
+        np.array([1.0, np.sqrt(2.0)])[order],
+        atol=2e-15,
+        rtol=2e-15,
+    )
+    for series in (model, pickle.loads(pickle.dumps(model))):
+        v = series.eval(z)
+        dv = series.evaluate(z, derivative)
+        np.testing.assert_allclose(v, profile * (1 + 2 * x), rtol=2e-15, atol=2e-15)
         np.testing.assert_allclose(
-            model.evaluate(derivative, X), g * (2 - 2 * x - 4 * x * x), atol=3e-15, rtol=3e-15
+            dv, profile * (2 - 2 * x - 4 * x * x), atol=3e-15, rtol=3e-15
         )
-        assert model.evaluate(derivative, X[:0]).shape == (0,)
-        with pytest.raises(ValueError):
-            model.coefficients.setflags(write=True)
-        assert not hasattr(model, "predict")
+        np.testing.assert_allclose(
+            v, values @ state.newton_coefficients, atol=2e-15, rtol=2e-15
+        )
+        np.testing.assert_allclose(
+            dv, derivatives @ state.newton_coefficients, atol=2e-15, rtol=2e-15
+        )
+        assert series.evaluate(z[:0], derivative).shape == (0,)
 
 
 def test_ordered_point_basis_matches_direct_nonorthogonal_factor():
@@ -130,147 +179,166 @@ def test_ordered_point_basis_matches_direct_nonorthogonal_factor():
     Q = np.exp(-1.7 * diff**2)
     G = np.exp(-1.7 * (centers - centers.T) ** 2)
     L = np.linalg.cholesky(G)
-    basis = NewtonBasis.from_kernel(kernel, centers)
-    newton = NewtonExpansion(basis, L.T @ a)
-    model = KernelExpansion.from_kernel(kernel, centers, a)
-    np.testing.assert_allclose(basis.eval(centers), L, atol=2e-15, rtol=5e-15)
+    state = GreedyState.from_initial_data(
+        targets=G @ a, initial_power_candidates_sq=G.diagonal(), max_centers=3
+    )
+    for j in range(3):
+        state.update(j, G[:, j])
+    model = KernelExpansion(kernel, centers, a)
+    np.testing.assert_allclose(state.basis_values, L, atol=2e-15, rtol=5e-15)
+    np.testing.assert_allclose(
+        state.newton_coefficients, L.T @ a, atol=2e-15, rtol=5e-15
+    )
     centers[:] = 0
     a[:] = 0
-    for m in (model, newton):
-        np.testing.assert_allclose(m.eval(X), Q @ [2.0, -3.0, 0.4], atol=5e-15, rtol=5e-15)
-        expected = (-3.4 * diff * Q) @ [2.0, -3.0, 0.4]
-        np.testing.assert_allclose(
-            m.evaluate(PartialDerivativeFunctional((1,)), X), expected, atol=5e-15, rtol=5e-15
+    np.testing.assert_allclose(
+        model.eval(X), Q @ [2.0, -3.0, 0.4], atol=5e-15, rtol=5e-15
+    )
+    expected = (-3.4 * diff * Q) @ [2.0, -3.0, 0.4]
+    np.testing.assert_allclose(
+        model.evaluate(X, Operator(partials={(1,): 1})),
+        expected,
+        atol=5e-15,
+        rtol=5e-15,
+    )
+    assert model.eval(X[:0]).shape == (0,)
+
+
+def test_affine_order_and_one_term_prefix():
+    x = np.array([[1.0], [0.0]])
+    z = np.array([1.0, 0.0, -2.0])
+    series = KernelExpansion(Affine(), x, [2.0, -1.0])
+    np.testing.assert_array_equal(series.eval(z[:, None]), 1 + 2 * z)
+    G = 1 + x @ x.T
+    for order in ([0, 1], [1, 0]):
+        state = GreedyState.from_initial_data(
+            targets=[3.0, 1.0], initial_power_candidates_sq=G.diagonal(), max_centers=2
         )
-        assert m.eval(X[:0]).shape == (0,)
+        for j in order:
+            state.update(j, G[:, j])
+        if order[0] == 0:
+            U = np.column_stack((1 + z, 1 - z)) / np.sqrt(2.0)
+            expected = np.array([3.0, -1.0]) / np.sqrt(2.0)
+            assert state.kernel_coefficients(1)[0] == pytest.approx(
+                1.5, abs=1e-15, rel=0
+            )
+        else:
+            U = np.column_stack((np.ones_like(z), z))
+            expected = np.array([1.0, 2.0])
+        Q = 1 + z[:, None] * x[order].T
+        np.testing.assert_allclose(
+            state.newton_coefficients, expected, rtol=2e-15, atol=0.0
+        )
+        np.testing.assert_allclose(
+            U @ state.basis_values[order].T, Q, rtol=2e-15, atol=2e-15
+        )
+        np.testing.assert_allclose(
+            U @ state.newton_coefficients, 1 + 2 * z, rtol=2e-15, atol=2e-15
+        )
 
 
-def test_repeated_representers_can_be_summed_but_not_orthonormalized():
-    kernel = GaussianKernel(gamma=1.0)
+def test_rank_deficient_and_repeated_representers():
     centers = np.zeros((2, 1))
-    m = KernelExpansion.from_kernel(kernel, centers, [2.0, -2.0])
-    np.testing.assert_array_equal(m.eval([[0.0], [0.3]]), [0.0, 0.0])
-    # For this all-ones matrix the second Cholesky pivot is exactly zero.
-    with pytest.raises(ValueError, match="positive definite"):
-        NewtonBasis.from_kernel(kernel, centers)
+    model = KernelExpansion(GaussianKernel(gamma=1.0), centers, [2.0, -2.0])
+    np.testing.assert_array_equal(model.eval([[0.0], [0.3]]), [0.0, 0.0])
+    constant = KernelExpansion(GaussianKernel(gamma=0.0), [[0.0], [1.0]], [2.0, -1.0])
+    np.testing.assert_array_equal(constant.eval([[0.0], [0.3]]), [1.0, 1.0])
     for coeff in ([np.nan, 1], [0.0], [[1], [2]], [1 + 1j, 1]):
         with pytest.raises((ValueError, TypeError)):
-            KernelExpansion.from_kernel(kernel, centers, coeff)
+            KernelExpansion(GaussianKernel(), centers, coeff)
 
 
 def test_given_coefficients_do_not_require_unused_gram_pair():
-    from grekic import (
-        FunctionalPairRegistry,
-        LaplacianFunctional,
-        create_default_functional_pair_registry,
-    )
+    class ValueLaplaceOnly(FeatureKernel):
+        def op_eval_direct(self, X, Y, L, M):
+            if L.value is not None and M.laplacian is not None:
+                return 2 * X**2 + np.zeros(len(Y))
+            raise NotImplementedError
 
-    lap = LaplacianFunctional()
-    observations = ObservationGroup(lap, [[0.5]])
-    registry = FunctionalPairRegistry()
-    with pytest.warns(UserWarning, match="A custom formula for built-in observations"):
-        registry.register(
-            ValueFunctional, LaplacianFunctional, lambda k, r, X, c, Y: 2 * X**2 + np.zeros(len(Y))
-        )
-    with pytest.warns(UserWarning, match="A custom formula for built-in observations"):
-        registry.register(
-            LaplacianFunctional,
-            LaplacianFunctional,
-            create_default_functional_pair_registry().resolve(lap, lap),
-        )
-    e = GeneralizedKernelEvaluator(FeatureKernel(quadratic_features), registry)
-    model = KernelExpansion.from_generalized_kernel(e, observations, [1.0])
-    np.testing.assert_array_equal(model.eval([[-2.0], [0.25]]), [8.0, 0.125])
+    model = KernelExpansion(
+        ValueLaplaceOnly(quadratic_features), [[0.5]], [1.0], Operator(laplacian=1.0)
+    )
+    z = [[-2.0], [0.25]]
+    np.testing.assert_array_equal(model.eval(z), [8.0, 0.125])
     with pytest.raises(NotImplementedError):
-        NewtonBasis.from_generalized_kernel(e, observations)
+        model.evaluate(z, Operator(laplacian=1.0))
+    np.testing.assert_array_equal(model.eval(z), [8.0, 0.125])
 
 
-def _two_observations():
-    return g.CollocationData(
-        (g.FunctionalConditions("v", [[0.0], [1.0]], [1.0, 2.0], g.ValueFunctional()),)
-    )
+@pytest.mark.parametrize("n", [2, 3])
+def test_unexpected_pair_shape_is_rejected_before_broadcast(n):
+    class Bad(FeatureKernel):
+        def op_eval(self, X, Y, L, M):
+            return np.zeros((1, 1))
 
-
-@pytest.mark.parametrize("size", [2, 3])
-def test_generalized_basis_checks_gram_and_query_before_recursion(size):
-    class BadMatrix(g.GeneralizedKernelEvaluator):
-        def assemble_matrix(self, r, c):
-            gram = super().assemble_matrix(r, c)
-            return gram[:1, :1] if r.n_conditions == size else gram
-
-    ev = BadMatrix(g.GaussianKernel())
+    model = KernelExpansion(Bad(), [[0.0], [1.0]], [1.0, 2.0], Operator(value=1))
     with pytest.raises(ValueError, match="shape"):
-        basis = g.NewtonBasis.from_generalized_kernel(ev, _two_observations())
-        basis.eval([[0.3], [0.6], [0.9]])
+        model.eval(np.ones((n, 1)))
 
 
-def test_published_positions_cannot_reinterpret_a_bound_expansion():
-    x = np.array([[0.0], [1.0]])
-    obs = Observations((ObservationGroup(ValueFunctional(), x),), ([1, 0],))
-    ev = GeneralizedKernelEvaluator(GaussianKernel(gamma=1.0))
-    model = KernelExpansion.from_generalized_kernel(ev, obs, [2.0, 3.0])
-    original = obs.positions[0]
-    with pytest.raises(ValueError):
-        original.setflags(write=True)
-    import warnings
-
-    with warnings.catch_warnings():
-        # Older NumPy versions allow assigning dtype/shape to read-only arrays.
-        warnings.simplefilter("ignore", DeprecationWarning)
-        for key, value in (("dtype", np.float64), ("shape", (1, 2))):
-            try:
-                setattr(original, key, value)
-            except (TypeError, ValueError, AttributeError):
-                pass
-    np.testing.assert_array_equal(obs.positions[0], [1, 0])
-    assert np.issubdtype(obs.positions[0].dtype, np.integer)
-    expected = [3.0 + 2.0 * np.exp(-1.0), 2.0 + 3.0 * np.exp(-1.0)]
-    np.testing.assert_allclose(model.eval(x), expected, rtol=0, atol=2e-15)
-
-
-def test_matern32_one_sided_query_does_not_require_a_gram_matrix():
-    evaluator = GeneralizedKernelEvaluator(g.Matern32Kernel(gamma=1.0))
-    obs = ObservationGroup(g.LaplacianFunctional(), [[0.0]])
-    series = KernelExpansion.from_generalized_kernel(evaluator, obs, [1.0])
-    # Differentiate (1+r) exp(-r) twice on the right, then take the limit at r=0.
+def test_matern32_one_sided_evaluation_requires_no_gram_matrix():
+    series = KernelExpansion(
+        g.Matern32Kernel(gamma=1.0), [[0.0]], [1.0], Operator(laplacian=1.0)
+    )
     x = np.array([-2.0, 0.0, 0.5, 1.0])
     expected = (abs(x) - 1) * np.exp(-abs(x))
     np.testing.assert_allclose(series.eval(x[:, None]), expected, rtol=4e-15, atol=0)
     with pytest.raises(ValueError):
-        NewtonBasis.from_generalized_kernel(evaluator, obs)
+        series.evaluate(x[:, None], Operator(laplacian=1.0))
 
 
 @pytest.mark.slow
-def test_default_radial_prediction_splits_large_queries(monkeypatch):
+def test_default_radial_prediction_and_expansion_split_large_inputs(monkeypatch):
     for option in (
         "VKOGA_EVAL_PROD_CHUNK_SIZE",
         "GREKIC_EVAL_PROD_MEMORY_MB",
         "VKOGA_EVAL_PROD_MEMORY_MB",
     ):
         monkeypatch.delenv(option, raising=False)
-
-    # At spacing 32 all off-diagonal Gaussian values round to zero.
+    # Off-diagonal Gaussian values round to zero, including after a 1/4 shift.
     x = 32.0 * np.arange(128)[:, None]
     y = np.arange(1.0, len(x) + 1)
-    model = g.GreKInterpolator(
-        GaussianKernel(gamma=1.0),
-        g.BetaGreedyPointSelectionRule(1.0),
-        len(x),
-        g.KeepLastModelSelectionRule(),
-    ).fit(x, y)
-    # This exceeds the default radial workspace. Do not prescribe the split.
-    query = np.arange(12000) % len(x)
-    reference = (
-        model.kernel.eval(x[query], model.selected_centers_) @ model.selected_kernel_coefficients_
-    )
-    np.testing.assert_array_equal(reference, y[query])
+    kernel = GaussianKernel(gamma=1.0)
+    args = (kernel, g.BetaGreedyPointSelectionRule(1.0), len(x))
+    last = g.KeepLastModelSelectionRule()
+    model = g.GreKInterpolator(*args, model_selection_rule=last).fit(x, y)
+    grad = Operator(gradient=[1.0])
+    value = Operator(value=1.0)
+    collocator = g.GreKCollocator(*args, model_selection_rule=last).fit(x, grad, y)
+    order = np.arange(12000) % len(x)
+    z = x[order]
+    shifted = z + 0.25
+    centers, c = model.selected_centers_, model.selected_kernel_coefficients_
+    reference = kernel.eval(z, centers) @ c
+    np.testing.assert_array_equal(reference, y[order])
+    points, d = collocator.selected_points_, collocator.selected_kernel_coefficients_
+    values = kernel.op_eval(shifted, points, value, grad) @ d
+    derivatives = kernel.op_eval(shifted, points, grad, grad) @ d
     sizes = []
-    evaluate = GaussianKernel._eval_points
 
-    def observe(kernel, rows, centers):
-        sizes.append(len(rows))
-        return evaluate(kernel, rows, centers)
+    def trace(original):
+        def watched(self, X, Y, *args):
+            sizes.append((len(X), len(Y)))
+            return original(self, X, Y, *args)
 
-    monkeypatch.setattr(GaussianKernel, "_eval_points", observe)
-    np.testing.assert_array_equal(model.predict(x[query]), reference)
-    assert sum(sizes) == len(query) and max(sizes) < len(query)
+        return watched
+
+    monkeypatch.setattr(
+        GaussianKernel, "_eval_points", trace(GaussianKernel._eval_points)
+    )
+    monkeypatch.setattr(GaussianKernel, "op_eval", trace(GaussianKernel.op_eval))
+    expansion = collocator.get_kernel_expansion()
+    for compute, expected in (
+        (lambda: kernel.eval_prod(z, centers, c), reference),
+        (lambda: model.predict(z), reference),
+        (lambda: model.get_kernel_expansion().eval(z), reference),
+        (lambda: kernel.op_eval_prod(shifted, points, d, value, grad), values),
+        (lambda: collocator.predict(shifted), values),
+        (lambda: expansion.eval(shifted), values),
+        (lambda: collocator.evaluate(grad, shifted), derivatives),
+        (lambda: expansion.evaluate(shifted, grad), derivatives),
+    ):
+        sizes.clear()
+        np.testing.assert_array_equal(compute(), expected)
+        assert sum(n * m for n, m in sizes) == len(z) * len(x)
+        assert max(n * m for n, m in sizes) < len(z) * len(x)

@@ -10,6 +10,7 @@ from grekic.kernel import (
     Matern52Kernel,
     Matern72Kernel,
     Matern92Kernel,
+    Operator,
     kernel_from_config,
 )
 from grekic.utils import pairwise_euclidean_distance
@@ -26,7 +27,9 @@ def test_matern32_eval_prod_matches_eval_matvec_with_and_without_chunking():
 
     expected = kernel.eval(X, Y) @ v
 
-    np.testing.assert_allclose(kernel.eval_prod(X, Y, v), expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        kernel.eval_prod(X, Y, v), expected, rtol=1e-12, atol=1e-12
+    )
     np.testing.assert_allclose(
         kernel.eval_prod(X, Y, v, chunk_size=5),
         expected,
@@ -55,7 +58,7 @@ def test_kernel_configuration_roundtrip(kind, cls, gamma, direct_gamma):
     metadata = kernel.to_dict()
     json.dumps(metadata)
     assert metadata["kernel_type"] == kind
-    assert set(metadata["parameters"]) == {"gamma", "distance_metric"}
+    assert set(metadata["parameters"]) == {"gamma"}
     assert "kernel_type" not in metadata["parameters"]
     convention = (
         "gamma is the coefficient in exp(-gamma * r^2)"
@@ -96,28 +99,64 @@ def test_matern32_rejects_nan_gamma():
         Matern32Kernel(gamma=np.nan)
 
 
-def test_unknown_distance_metric_raises_through_kernel_eval():
-    X = np.zeros((2, 2))
-    Y = np.zeros((3, 2))
-    kernel = GaussianKernel(gamma=1.0, distance_metric="bad_metric")
-    with pytest.raises(ValueError, match="Unsupported distance metric"):
-        kernel.eval(X, Y)
+def test_removed_metric_keyword():
+    with pytest.raises(TypeError):
+        GaussianKernel(distance_metric="euclidean")
 
 
-def test_gaussian_partial_derivatives_reconstruct_named_derivative_apis():
+def test_gaussian_partial_derivatives_reconstruct_operator_formulas():
     X = np.array([[-0.7, 0.2], [0.1, -0.4], [0.8, 0.6]])
     Y = np.array([[-0.5, -0.1], [0.4, 0.9]])
     kernel = GaussianKernel(gamma=0.7)
     zero = (0, 0)
-    np.testing.assert_array_equal(kernel.partial_derivative(X, Y, zero, zero), kernel.eval(X, Y))
+    np.testing.assert_array_equal(
+        kernel.partial_derivative(X, Y, zero, zero), kernel.eval(X, Y)
+    )
 
     gx, gy = gradients_from_partials(kernel, X, Y)
     lx, ly, both = laplacians_from_partials(kernel, X, Y)
-    np.testing.assert_allclose(gx, kernel.gradient_wrt_first(X, Y), rtol=0.0, atol=1e-14)
-    np.testing.assert_allclose(gy, kernel.gradient_wrt_second(X, Y), rtol=0.0, atol=1e-14)
-    np.testing.assert_allclose(lx, kernel.laplacian_wrt_first(X, Y), rtol=0.0, atol=2e-14)
-    np.testing.assert_allclose(ly, kernel.laplacian_wrt_second(X, Y), rtol=0.0, atol=2e-14)
-    np.testing.assert_allclose(both, kernel.bilaplacian(X, Y), rtol=1e-14, atol=5e-14)
+    np.testing.assert_allclose(
+        gx,
+        np.stack(
+            [
+                kernel.op_eval(X, Y, Operator(gradient=e), Operator(value=1))
+                for e in np.eye(np.shape(X)[1])
+            ],
+            axis=-1,
+        ),
+        rtol=0.0,
+        atol=1e-14,
+    )
+    np.testing.assert_allclose(
+        gy,
+        np.stack(
+            [
+                kernel.op_eval(X, Y, Operator(value=1), Operator(gradient=e))
+                for e in np.eye(np.shape(X)[1])
+            ],
+            axis=-1,
+        ),
+        rtol=0.0,
+        atol=1e-14,
+    )
+    np.testing.assert_allclose(
+        lx,
+        kernel.op_eval(X, Y, Operator(laplacian=1), Operator(value=1)),
+        rtol=0.0,
+        atol=2e-14,
+    )
+    np.testing.assert_allclose(
+        ly,
+        kernel.op_eval(X, Y, Operator(value=1), Operator(laplacian=1)),
+        rtol=0.0,
+        atol=2e-14,
+    )
+    np.testing.assert_allclose(
+        both,
+        kernel.op_eval(X, Y, Operator(laplacian=1), Operator(laplacian=1)),
+        rtol=1e-14,
+        atol=5e-14,
+    )
 
 
 def test_gaussian_partial_derivatives_match_individual_calls():
@@ -157,8 +196,8 @@ def test_partial_derivative_validates_multi_index_dimensions():
     "bad, error",
     [
         ((-1,), ValueError),
-        ((True,), TypeError),
-        ((1.0,), TypeError),
+        ((True,), ValueError),
+        ((1.0,), ValueError),
         ((), ValueError),
         ((0, 0), ValueError),
     ],
@@ -185,19 +224,30 @@ def test_inherited_batch_checks_indices_before_calling_custom_partial(bad, error
 def test_matern32_supports_first_derivatives_but_not_bilaplacian():
     kernel = Matern32Kernel(gamma=1.0)
 
-    with pytest.raises(NotImplementedError, match="bilaplacian"):
-        kernel.bilaplacian(np.array([[0.0]]), np.array([[1.0]]))
+    with pytest.raises(ValueError, match="total order"):
+        kernel.op_eval(
+            np.array([[0.0]]),
+            np.array([[1.0]]),
+            Operator(laplacian=1),
+            Operator(laplacian=1),
+        )
 
     x, y = np.array([[0.0]]), np.array([[1.0]])
     np.testing.assert_allclose(
-        kernel.directional_derivative_wrt_first(x, y, y), [[np.exp(-1.0)]], rtol=2e-15
+        kernel.op_eval(x, y, Operator(gradient=y), Operator(value=1)),
+        [[np.exp(-1.0)]],
+        rtol=2e-15,
     )
     np.testing.assert_allclose(
-        kernel.partial_derivative(x, y, alpha=(1,), beta=(0,)), [[np.exp(-1.0)]], rtol=2e-15
+        kernel.partial_derivative(x, y, alpha=(1,), beta=(0,)),
+        [[np.exp(-1.0)]],
+        rtol=2e-15,
     )
 
 
-@pytest.mark.parametrize("kernel", [GaussianKernel(gamma=2.0), Matern32Kernel(gamma=3.0)])
+@pytest.mark.parametrize(
+    "kernel", [GaussianKernel(gamma=2.0), Matern32Kernel(gamma=3.0)]
+)
 def test_factory_reproduces_analytic_values(kernel):
     X = np.array([[0.0], [2.0]])
     Y = np.array([[1.0], [3.0]])

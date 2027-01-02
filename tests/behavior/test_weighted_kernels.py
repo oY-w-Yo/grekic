@@ -9,35 +9,32 @@ import numpy as np
 import pytest
 
 from grekic import (
-    CollocationData,
-    DirectionalDerivativeFunctional,
-    FunctionalConditions,
-    GeneralizedKernelEvaluator,
+    BetaGreedyPointSelectionRule,
     GreKCollocator,
     KeepLastModelSelectionRule,
-    LaplacianFunctional,
-    ValueFunctional,
-    point_selection_rule_from_config,
-    robin_functional,
 )
-from grekic.greedy.candidate_selection import BetaGreedyPointSelectionRule
 from grekic.interpolation.interpolator import GreKInterpolator
 from grekic.kernel import (
-    AnalyticDifferentiableFunction,
     GaussianKernel,
     Matern32Kernel,
     Matern52Kernel,
     Matern72Kernel,
     Matern92Kernel,
-    MultiplicativelyWeightedKernel,
+    Operator,
+    WeightedKernel,
 )
 
-from ..kernels import FirstCoordinateWeight, QuadraticWeight, first_coordinate_kernel
+from ..kernels import (
+    AnalyticWeight,
+    FirstCoordinateWeight,
+    QuadraticWeight,
+    first_coordinate_kernel,
+)
 from .paths import check_directional_derivatives
 
 
 def test_weighted_constant_base_keeps_weight_derivatives():
-    weight = AnalyticDifferentiableFunction(
+    weight = AnalyticWeight(
         dimension=1,
         derivatives={
             (0,): lambda x: x[:, 0] ** 2,
@@ -45,14 +42,20 @@ def test_weighted_constant_base_keeps_weight_derivatives():
             (2,): lambda x: np.full(len(x), 2.0),
         },
     )
-    k = MultiplicativelyWeightedKernel(base_kernel=Matern32Kernel(gamma=0.0), weight=weight)
+    k = WeightedKernel(base_kernel=Matern32Kernel(gamma=0.0), weight=weight)
     x = np.array([[0.0], [2.0]])
-    np.testing.assert_array_equal(k.bilaplacian(x, x), np.full((2, 2), 4.0))
-    np.testing.assert_array_equal(k.diagonal_bilaplacian(x), [4.0, 4.0])
+    np.testing.assert_array_equal(
+        k.op_eval(x, x, Operator(laplacian=1), Operator(laplacian=1)),
+        np.full((2, 2), 4.0),
+    )
+    np.testing.assert_array_equal(
+        k.op_cross_diagonal(x, x, Operator(laplacian=1), Operator(laplacian=1)),
+        [4.0, 4.0],
+    )
 
 
 def test_weighted_constant_multiple_and_gram_positivity():
-    weight = AnalyticDifferentiableFunction(
+    weight = AnalyticWeight(
         dimension=1,
         derivatives={
             (0,): lambda x: np.full(len(x), -3.0),
@@ -63,12 +66,12 @@ def test_weighted_constant_multiple_and_gram_positivity():
     x = np.array([[-0.5], [0.0], [0.5], [1.0]])
     for family in (GaussianKernel, Matern52Kernel, Matern72Kernel, Matern92Kernel):
         base = family(gamma=1.0)
-        wrapped = MultiplicativelyWeightedKernel(base_kernel=base, weight=weight)
+        wrapped = WeightedKernel(base_kernel=base, weight=weight)
         gram = wrapped.eval(x, x)
         np.testing.assert_allclose(gram, 9 * base.eval(x, x), rtol=4e-15)
         np.testing.assert_allclose(
-            wrapped.bilaplacian(x, x),
-            9 * base.bilaplacian(x, x),
+            wrapped.op_eval(x, x, Operator(laplacian=1), Operator(laplacian=1)),
+            9 * base.op_eval(x, x, Operator(laplacian=1), Operator(laplacian=1)),
             rtol=5e-15,
             atol=2e-14,
         )
@@ -107,26 +110,28 @@ def test_spd_guarantee_depends_on_the_point_set_without_changing_global_flag():
     assert kernel.minimum_absolute_weight(with_zero_weight) == 0.0
 
 
-def test_interpolator_uses_point_set_spd_guarantee_for_condition_numbers():
+def test_weighted_spd_gram_condition_number():
+    from grekic.utils import estimate_cond
+
     kernel = first_coordinate_kernel()
     points = np.array([[0.2, -0.5], [0.7, 0.4], [1.1, 0.6]])
     targets = np.array([1.0, -0.3, 0.8])
-    interpolator = GreKInterpolator(
-        kernel=kernel,
-        point_selection_rule=BetaGreedyPointSelectionRule(beta=0.0),
-        max_centers=3,
-        store_cond=True,
+    model = GreKInterpolator(
+        kernel,
+        BetaGreedyPointSelectionRule(0),
+        3,
+        model_selection_rule=KeepLastModelSelectionRule(),
+    ).fit(points, targets)
+    np.testing.assert_allclose(
+        estimate_cond(kernel.eval(model.selected_centers_, model.selected_centers_)),
+        np.linalg.cond(kernel.eval(points, points)),
+        rtol=1e-12,
     )
-
-    interpolator.fit(points, targets)
-
-    assert interpolator.history_.records
-    assert all(record.condition_number is not None for record in interpolator.history_.records)
 
 
 def test_weighted_directional_derivatives_and_bilaplacian():
     for base in (GaussianKernel(gamma=0.9), Matern52Kernel(gamma=1.4)):
-        kernel = MultiplicativelyWeightedKernel(
+        kernel = WeightedKernel(
             base_kernel=base,
             weight=QuadraticWeight(),
         )
@@ -139,61 +144,48 @@ def test_weighted_directional_derivatives_and_bilaplacian():
 
 def test_weighted_self_pairs():
     for base in (GaussianKernel(gamma=0.9), Matern52Kernel(gamma=1.4)):
-        kernel = MultiplicativelyWeightedKernel(
+        kernel = WeightedKernel(
             base_kernel=base,
             weight=QuadraticWeight(),
         )
         X = np.array([[0.2, 0.3], [0.7, 0.4], [0.4, 0.8]])
         A = np.array([[1.0, 0.0], [0.6, -0.8], [0.0, 2.0]])
-        evaluator = GeneralizedKernelEvaluator(kernel)
+
         for func in (
-            ValueFunctional(),
-            LaplacianFunctional(),
-            DirectionalDerivativeFunctional(A),
-            robin_functional(A, alpha=1.5, beta=0.4),
+            Operator(value=1),
+            Operator(laplacian=1),
+            Operator(gradient=A),
+            Operator(gradient=0.4 * A, value=1.5),
         ):
             np.testing.assert_allclose(
-                evaluator.diagonal(func, X),
-                np.diag(evaluator.evaluate(func, X, func, X)),
+                kernel.op_diagonal(X, func),
+                np.diag(kernel.op_eval(X, X, func, func)),
                 rtol=1e-13,
                 atol=1e-13,
             )
 
 
 def test_weighted_collocation_predictions():
-    kernel = MultiplicativelyWeightedKernel(
+    kernel = WeightedKernel(
         base_kernel=Matern52Kernel(gamma=1.5),
         weight=QuadraticWeight(),
     )
-    data = CollocationData(
-        (
-            FunctionalConditions(
-                "interior",
-                np.array([[0.25, 0.25], [0.5, 0.5], [0.75, 0.75]]),
-                np.array([1.0, 2.0, 1.5]),
-                LaplacianFunctional(),
-            ),
-            FunctionalConditions(
-                "robin",
-                np.array([[0.2, 0.8], [0.8, 0.2]]),
-                np.array([0.5, -0.5]),
-                robin_functional(np.array([[0.0, 1.0], [1.0, 0.0]]), alpha=1.0, beta=0.5),
-            ),
-        )
-    )
+    x = [[[0.25, 0.25], [0.5, 0.5], [0.75, 0.75]], [[0.2, 0.8], [0.8, 0.2]]]
+    L = [Operator(laplacian=1), Operator(value=1, gradient=[[0, 0.5], [0.5, 0]])]
+    y = [[1, 2, 1.5], [0.5, -0.5]]
     collocator = GreKCollocator(
-        generalized_kernel_evaluator=GeneralizedKernelEvaluator(kernel),
-        point_selection_rule=point_selection_rule_from_config("f_greedy"),
-        max_terms=data.n_conditions,
+        kernel,
+        BetaGreedyPointSelectionRule(1),
+        5,
         model_selection_rule=KeepLastModelSelectionRule(),
         normalize_conditions=True,
-    ).fit(data)
-    assert collocator.n_selected_ == data.n_conditions
+    ).fit(x, L, y)
+    assert collocator.n_selected_ == 5
     assert np.all(np.isfinite(collocator.predict(np.array([[0.4, 0.6]]))))
 
 
 @dataclass(frozen=True, kw_only=True)
-class ScaledWeightedKernel(MultiplicativelyWeightedKernel):
+class ScaledWeightedKernel(WeightedKernel):
     amplitude: float = 1.0
 
     def eval(self, X, Y):
@@ -204,7 +196,7 @@ class ScaledWeightedKernel(MultiplicativelyWeightedKernel):
 
 
 def test_weighted_subclass_cannot_inherit_derivatives_of_a_different_kernel():
-    class Changed(MultiplicativelyWeightedKernel):
+    class Changed(WeightedKernel):
         def eval(self, X, Y):
             return super().eval(X, Y) + 1
 

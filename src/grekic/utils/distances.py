@@ -18,13 +18,6 @@ def _point_pair(X, Y):
     return x, y
 
 
-def _check_metric(metric):
-    if not isinstance(metric, str) or metric.strip().lower() != "euclidean":
-        raise ValueError(
-            f"Unsupported distance metric '{metric}'. Currently supported metrics: euclidean."
-        )
-
-
 def _squared_distance(x, y):
     """Use direct differences, also for off-diagonal overlaps.
 
@@ -59,6 +52,18 @@ def _squared_distance(x, y):
         return result
 
 
+def _scaled_difference(x, y, scale):
+    """Keep close coordinates paired and allow a representable scaled difference."""
+    with np.errstate(over="ignore", under="ignore"):
+        delta = np.subtract(x, y)
+        if scale != 1:
+            overflow = np.isinf(delta)
+            delta *= scale
+            if overflow.any():
+                np.copyto(delta, x * scale - y * scale, where=overflow)
+    return delta
+
+
 def _distance(x, y, *, scale=1.0):
     """Euclidean distances in scaled units, independent of squared range."""
     result = np.empty((len(x), len(y)))
@@ -73,16 +78,8 @@ def _distance(x, y, *, scale=1.0):
     with np.errstate(over="ignore", under="ignore"):
         for start in range(0, len(x), rows):
             points = x[start : start + rows, None, :]
-            delta = points - y
-            multiplier = scale
-            if scale < 1:
-                # Shrink before taking the norm, even when each difference
-                # fits but the length does not. Keep close coordinates paired.
-                overflow = np.isinf(delta)
-                delta *= scale
-                if overflow.any():
-                    np.copyto(delta, points * scale - y * scale, where=overflow)
-                multiplier = 1.0
+            delta = _scaled_difference(points, y, scale) if scale < 1 else points - y
+            multiplier = 1.0 if scale < 1 else scale
             if x.shape[1] == 1:
                 norm = np.abs(delta[..., 0])
             elif x.shape[1] == 2:
@@ -116,9 +113,3 @@ def pairwise_squared_euclidean_distance(X, Y) -> np.ndarray:
 def pairwise_euclidean_distance(X, Y) -> np.ndarray:
     """Euclidean distances between rows of X and Y."""
     return _distance(*_point_pair(X, Y))
-
-
-def pairwise_distance(X, Y, metric: str = "euclidean") -> np.ndarray:
-    """Evaluate the supported Euclidean distance metric."""
-    _check_metric(metric)
-    return pairwise_euclidean_distance(X, Y)

@@ -6,8 +6,7 @@ import math
 import numpy as np
 import pytest
 
-from grekic import build_training_data
-from grekic.greedy.process import STOP_ALL_CANDIDATES, STOP_RESIDUAL_TOO_SMALL
+from grekic.greedy import BetaGreedyPointSelectionRule, GreedyState, run_greedy_process
 
 from ..factories import (
     interpolator,
@@ -18,15 +17,14 @@ from ..factories import (
 from ..kernels import FeatureKernel
 
 
-def test_max_terms_larger_than_condition_count_selects_each_condition_once():
+def test_max_functionals_larger_than_condition_count_selects_each_condition_once():
     data = value_conditions()
-    collocator = value_collocator(max_terms=20).fit(data)
+    collocator = value_collocator(max_functionals=20).fit(*data)
 
-    assert collocator.n_selected_full_ == data.n_conditions
-    assert (
-        len(np.unique(collocator.history_.get_field_values("selected_candidate_index")))
-        == data.n_conditions
-    )
+    assert collocator.n_selected_terminal_ == len(data[0])
+    assert len(
+        np.unique(collocator.history_.get_field_values("selected_candidate_index"))
+    ) == len(data[0])
     assert collocator.stop_reason_ == "all_candidates_selected"
 
 
@@ -38,7 +36,7 @@ def test_fit_stops_when_all_candidates_selected_if_budget_exceeds_candidates():
     solver.fit(X, y)
 
     assert solver.n_selected_ == 2
-    assert solver.stop_reason_ == STOP_ALL_CANDIDATES
+    assert solver.stop_reason_ == "all_candidates_selected"
 
 
 def test_fit_stops_when_residual_becomes_small_enough():
@@ -48,7 +46,7 @@ def test_fit_stops_when_residual_becomes_small_enough():
 
     solver.fit(X, y)
 
-    assert solver.stop_reason_ == STOP_RESIDUAL_TOO_SMALL
+    assert solver.stop_reason_ == "residual_too_small"
     assert solver.n_selected_ < 10
     assert len(solver.history_) >= 1
     assert solver.history_.records[-1].residual_rmse <= solver.residual_tol
@@ -77,13 +75,20 @@ def test_effective_config_is_used_for_stop_and_serialization(kind, direct, tmp_p
         s = json.loads(json.dumps(m.result_summary(), allow_nan=False))
         q = s["terminal_model"]["quality"]
         assert s["stop_reason"] == "accuracy_reached"
-        assert q["residual_max"] == s["config"]["residual_max_tol"] == 2**53 + 4
+        assert s["config"]["residual_max_tol"] == 2**53 + 3
+        # On ARM, NumPy can pickle longdouble and float64 with the same dtype.
+        if m is model:
+            assert type(m.fit_config_["residual_tol"]) is np.longdouble
+        assert m.fit_config_["residual_tol"].dtype == np.dtype(np.longdouble)
+        assert q["residual_max"] == float(s["config"]["residual_max_tol"]) == 2**53 + 4
         assert q["residual_rmse"] > s["config"]["residual_tol"] == 0.5
 
 
 @pytest.mark.parametrize("kind", ["point", "raw"])
 @pytest.mark.parametrize("order", [[0, 1, 2], [1, 0, 2]])
-def test_power_stop_uses_history_and_does_not_certify_the_true_power(kind, order, recwarn):
+def test_power_stop_uses_history_and_does_not_certify_the_true_power(
+    kind, order, recwarn
+):
     x = np.zeros((3, 6))
     x[0, 0] = x[1, -1] = 1.0
     x[2] = np.array([3, 2, 1, 1, 1, 2**28]) * 2.0**-28
@@ -97,11 +102,14 @@ def test_power_stop_uses_history_and_does_not_certify_the_true_power(kind, order
         beta=0,
         kernel=FeatureKernel(),
         power_max_tol=1.0e-10,
+        retain_fit_state=True,
     )
     model.fit(*args, preselected_indices=[0, 1])
     initial = model.result_summary()["initial_model"]
     assert "meets_tolerance" not in initial
-    computed = initial["quality"]["power_max"]
+    computed = np.sqrt(model.retained_state_.at_iteration(0).power_candidates_sq.max())
+    if not len(model.history_):
+        assert computed == model.retained_quality_["power_max"]
     if model.stop_reason_ == "nonpositive_newton_diagonal":
         assert "Nonpositive Newton diagonal" in str(recwarn.pop(RuntimeWarning).message)
     assert not recwarn
@@ -111,12 +119,61 @@ def test_power_stop_uses_history_and_does_not_certify_the_true_power(kind, order
 
 @pytest.mark.parametrize(
     "budget,options,expected,reason",
-    [(100, {"power_tol": 0.0}, 3, STOP_ALL_CANDIDATES), (2, {}, 2, "max_centers")],
+    [
+        (100, {"power_tol": 0.0}, 3, "all_candidates_selected"),
+        (2, {}, 2, "max_centers"),
+    ],
     ids=["exhausted", "budget"],
 )
 def test_candidate_budget(budget, options, expected, reason):
-    data = build_training_data(np.array([[0.0], [0.5], [1.0]]), np.array([0.0, 1.0, 0.0]))
+    data = (np.array([[0.0], [0.5], [1.0]]), np.array([0.0, 1.0, 0.0]))
     model = interpolator(max_centers=budget, **options)
-    model.fit(data.X_candidates, data.y_candidates)
+    model.fit(*data)
     assert model.stop_reason_ == reason
-    assert model.n_selected_full_ == expected
+    assert model.n_selected_terminal_ == expected
+
+
+@pytest.mark.parametrize("kind", ["point", "raw"])
+@pytest.mark.parametrize("budget", [1, 2])
+@pytest.mark.parametrize("preselected", [False, True])
+@pytest.mark.parametrize(
+    "options,reason",
+    [
+        ({"residual_tol": 0.25}, "residual_too_small"),
+        ({"residual_max_tol": 0.25}, "accuracy_reached"),
+        (
+            {"residual_tol": 0.25, "power_max_tol": 0.5, "stopping_mode": "any"},
+            "accuracy_reached",
+        ),
+    ],
+)
+def test_accuracy_reason_has_priority_across_interfaces_and_saves(
+    kind, budget, preselected, options, reason, tmp_path
+):
+    x, y = np.eye(2), [1.0, 0.0]
+    solver, args = solver_for_values(
+        kind, x, y, kernel=FeatureKernel(), budget=budget, **options
+    )
+    solver.fit(*args, preselected_indices=[0] if preselected else None)
+    state = GreedyState.from_initial_data(
+        targets=y, initial_power_candidates_sq=[1, 1], max_centers=budget
+    )
+    if preselected:
+        state.update(0, x[:, 0])
+    segment = run_greedy_process(
+        state=state,
+        column=lambda i: x[:, i],
+        selection_rule=BetaGreedyPointSelectionRule(1),
+        max_steps=budget - int(preselected),
+        **options,
+    )
+    assert segment.stop_reason == reason
+    assert segment.history.records_to_dicts() == solver.history_.records_to_dicts()
+    assert solver.stop_reason_ == solver.result_summary()["stop_reason"] == reason
+    assert len(solver.history_) == int(not preselected)
+    solver.save(tmp_path / "compact")
+    with pytest.warns(RuntimeWarning):
+        solver.save(tmp_path / "full", mode="full")
+    assert solver.load(tmp_path / "compact").stop_reason_ == reason
+    full = solver.load(tmp_path / "full")
+    assert full.stop_reason_ == full.result_summary()["stop_reason"] == reason

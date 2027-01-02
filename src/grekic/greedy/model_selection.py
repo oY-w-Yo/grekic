@@ -8,15 +8,16 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 
 from ..utils.validation import _is_integer, _is_real_scalar
 
 
-class BaseModelSelectionRule(ABC):
+class ModelSelectionRule(ABC):
     """Base class for model-selection rules.
 
     Subclasses must implement ``select`` and ``to_dict`` and provide a
@@ -56,7 +57,9 @@ class ModelSelectionResult:
         }
 
 
-def _validate_records(records: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[str, Any]]:
+def _validate_records(
+    records: Sequence[Mapping[str, Any]],
+) -> Sequence[Mapping[str, Any]]:
     if len(records) == 0:
         raise ValueError("model selection requires at least one history record.")
     return records
@@ -72,7 +75,7 @@ def _record_int(record: Mapping[str, Any], key: str) -> int:
 
 
 @dataclass(frozen=True)
-class KeepLastModelSelectionRule(BaseModelSelectionRule):
+class KeepLastModelSelectionRule(ModelSelectionRule):
     """Retain the final greedy path record."""
 
     rule_name: str = "keep_last"
@@ -94,8 +97,18 @@ class KeepLastModelSelectionRule(BaseModelSelectionRule):
         )
 
 
+def _less(a, b):
+    # longdouble.item() may remain a NumPy scalar. Comparing it with
+    # a Python integer can silently round the integer or reject it.
+    if isinstance(a, np.longdouble) and isinstance(b, int):
+        return a == -np.inf or int(np.floor(a)) < b
+    if isinstance(b, np.longdouble) and isinstance(a, int):
+        return b != -np.inf and a < int(np.ceil(b))
+    return a < b
+
+
 @dataclass(frozen=True)
-class BestScoreModelSelectionRule(BaseModelSelectionRule):
+class BestScoreModelSelectionRule(ModelSelectionRule):
     """Retain the earliest record with the minimum named score.
 
     Every record must supply that score. Only selection_log_score admits
@@ -126,13 +139,13 @@ class BestScoreModelSelectionRule(BaseModelSelectionRule):
                     f"score '{self.score_name}' at record index {i} must be a real number."
                 )
             # Python compares int and float without rounding the integer first.
-            score = int(value) if _is_integer(value) else float(value)
+            score = value.item() if isinstance(value, np.generic) else value
             log_zero = self.score_name == "selection_log_score" and score == -np.inf
-            if isinstance(score, float) and not log_zero and not math.isfinite(score):
+            if not isinstance(score, int) and not log_zero and not np.isfinite(score):
                 raise ValueError(
                     f"score '{self.score_name}' at record index {i} must be finite; got {score!r}."
                 )
-            if best_score is None or score < best_score:
+            if best_score is None or _less(score, best_score):
                 best_index = i
                 best_score = score
 

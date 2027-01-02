@@ -1,76 +1,52 @@
 # GreKIC
 
-GreKIC is a NumPy package for greedy kernel methods. Fit a function from
-point samples, solve a generalized interpolation problem with linear
-observations, or assemble and study the numerical components separately.
+GreKIC is a NumPy package for greedy kernel interpolation and collocation.
+Given point values or linear functional conditions, it selects a subset,
+constructs a Newton basis incrementally and returns a solution in the
+standard basis. Training needs the diagonal and selected kernel columns.
 
 ## Install
 
-Use Python 3.10 or later. From a checkout, install into the environment that
-runs your experiments.
+Use Python 3.10 or later. From a checkout run `python -m pip install -e .`.
+Check the loaded version with `python -c "import grekic; print(grekic.__file__)"`.
+NumPy is the only runtime dependency.
 
-```bash
-python -m pip install -e .
-```
-
-For an installation from the published repository, use
-`python -m pip install git+https://github.com/oY-w-Yo/grekic.git`. The only
-runtime dependency is NumPy. The source package lives in `src/grekic`.
-After upgrading an older editable checkout, reinstall it and check
-`python -c "import grekic; print(grekic.__file__)"`.
-
-## Approximate a function
+## Interpolation
 
 ```python
 import numpy as np
-from grekic import BetaGreedyPointSelectionRule, GaussianKernel, GreKInterpolator
+from grekic import GaussianKernel, GreKInterpolator, point_selection_rule_from_config
 
-X = np.linspace(-1, 1, 101)[:, None]
+X = np.linspace(-1, 1, 41)[:, None]
 y = np.sin(3 * X[:, 0])
-model = GreKInterpolator(
-    kernel=GaussianKernel(gamma=2.0),
-    point_selection_rule=BetaGreedyPointSelectionRule(beta=1.0),
-    max_centers=20,
-    residual_max_tol=1e-8,
+solver = GreKInterpolator(
+    GaussianKernel(gamma=2), point_selection_rule_from_config("f_greedy"),
+    max_centers=12, residual_max_tol=1e-8,
 ).fit(X, y)
-
-query = np.array([[-0.7], [0.15], [0.45]])
-prediction = model.predict(query)
-print(prediction, model.n_selected_, model.stop_reason_)
-print(model.result_summary()["model"]["quality"])
+values = solver.predict([[0.15], [0.35]])
+print(solver.selected_indices_, solver.retained_quality_)
 ```
 
-Each successful step adds one representer to an ordered Newton basis.
-The default model rule keeps the earliest prefix with the smallest maximum
-training residual. `model.predict` evaluates that retained prefix. Request
-`KeepLastModelSelectionRule()` to use the terminal prefix.
+## Collocation
 
-If observations may repeat, [check or clean them explicitly](docs/USAGE.md#checking-repeated-observations)
-before fitting. Both solvers preserve the supplied rows.
+At the same point, impose a value and a first derivative. Each group
+specifies points, an operator and the corresponding scalar targets.
 
-## Where to start
+```python
+from grekic import GaussianKernel, GreKCollocator, Operator, BetaGreedyPointSelectionRule
 
-- [Using the solvers](docs/USAGE.md#point-samples) covers preselected
-  observations, stopping, history and persistence.
-- [Generalized collocation](docs/USAGE.md#generalized-collocation)
-  fits a value and a partial derivative at one site and checks the exact answer.
-- [Expansions](docs/USAGE.md#independent-expansions) constructs kernel
-  sums and ordered orthonormal bases without training data.
-- [Extending GreKIC](docs/USAGE.md#extension-points) explains
-  mathematical assumptions, user-defined rules and reusable components.
-- [Migration](docs/USAGE.md#migration-from-the-flat-layout) lists
-  behavior changes relevant to existing experiments.
-
-## Tests
-
-```bash
-python -m pip install -e '.[test]'
-python -m pytest
-python -m pytest tests/unit
-python -m pytest tests/behavior
-python -m pytest -m "not slow"
+solver = GreKCollocator(
+    GaussianKernel(gamma=2), BetaGreedyPointSelectionRule(1),
+    max_functionals=2, normalize_conditions=True,
+)
+solver.fit(
+    X=([[0.0]], [[0.0]]),
+    L=(Operator(value=1), Operator(gradient=[1])),
+    y=([3.0], [4.0]),
+)
+print(solver.predict([[0.0]]), solver.evaluate(Operator(gradient=[1]), [[0.0]]))
 ```
 
-The default run includes the slower numerical checks. The
-[test guide](tests/README.md) lists the independent references and the
-scope of each group. Cross-package experiments have their own environments.
+See [Usage](docs/USAGE.md) for grouped inputs, stopping and model selection,
+custom kernels, analysis, persistence and migration. See [Tests](tests/README.md)
+for independent numerical checks and the test suite.

@@ -1,238 +1,129 @@
-"""Greedy approximation subject to linear functional conditions."""
+"""Greedy collocation of grouped linear functional conditions."""
 
-from __future__ import annotations
-
+from copy import deepcopy
 from dataclasses import dataclass, field
+from time import perf_counter
 
 import numpy as np
 
-from .._solver import _Solver, _stats
+from .._solver import _fit_once, _Solver
 from ..expansion import KernelExpansion
-from ..greedy.candidate_selection import BasePointSelectionRule
-from ..greedy.model_fitting import fit_greedy_model
-from ..greedy.model_selection import BaseModelSelectionRule, BestScoreModelSelectionRule
-from ..kernel.functionals import LinearFunctional, ObservationGroup, Observations
-from ..kernel.generalized_kernel import GeneralizedKernelEvaluator
-from ..utils.validation import _checked_result, _divide_by_scales
-from .conditions import CollocationData
+from ..greedy.fitting import fit_greedy_model
+from ..kernel.generalized_kernels import Operator
+from ..utils.validation import annotate_error
+from .data import CollocationData, Group
+from .evaluation import _divide_by_scales, diagonal, product, training_columns
 
 
-@dataclass(repr=False)
+def _selected_blocks(data, indices, coefficients):
+    groups, vectors = [], []
+    for a, b, group in zip(data.offsets, data.offsets[1:], data.groups):
+        mask = (indices >= a) & (indices < b)
+        if mask.any():
+            rows = indices[mask] - a
+            groups.append(Group(group.X[rows], group.L.restrict(rows).copy()))
+            vectors.append(coefficients[mask])
+    return tuple(groups), tuple(vectors)
+
+
+@dataclass(eq=False, repr=False)
 class GreKCollocator(_Solver):
-    """Fit one generalized interpolation problem with optional normalization.
+    """Solve in the requested units and deliver coefficients in the original units."""
 
-    normalize_selection_only changes the residuals and powers supplied to the
-    point selector. normalize_conditions rescales the entire linear system.
-    """
+    max_functionals: int
+    normalize_conditions: bool = field(default=False, kw_only=True)
+    _budget = "max_functionals"
 
-    generalized_kernel_evaluator: GeneralizedKernelEvaluator
-    point_selection_rule: BasePointSelectionRule
-    max_terms: int
-    model_selection_rule: BaseModelSelectionRule = field(
-        default_factory=lambda: BestScoreModelSelectionRule(
-            score_name="residual_max", rule_name="keep_best_rmax"
-        )
-    )
-    power_tol: float = 1e-14
-    residual_tol: float = 0.0
-    normalize_conditions: bool = False
-    retain_fit_state: bool = False
-    normalize_selection_only: bool = field(default=False, kw_only=True)
-    residual_max_tol: float = field(default=0.0, kw_only=True)
-    power_max_tol: float = field(default=0.0, kw_only=True)
-    stopping_mode: str = field(default="all", kw_only=True)
-
-    _size_key = "n_selected_conditions"
-    _config_names = ("max_terms", "normalize_conditions", "normalize_selection_only")
-    _compact_fields = (
-        "generalized_kernel_evaluator",
-        "_data_dim",
-        "_selected_condition_indices",
-        "_selected_representer_coefficients",
-        "_selected_condition_scales",
-        "_selected_groups",
-    )
-
-    _switches = ("normalize_conditions", "normalize_selection_only")
-
-    def __post_init__(self):
-        self._initialize()
-
-    def _check_options(self):
-        super()._check_options()
-        if not isinstance(self.generalized_kernel_evaluator, GeneralizedKernelEvaluator):
-            raise TypeError("generalized_kernel_evaluator must be a GeneralizedKernelEvaluator.")
-        if self.normalize_conditions and self.normalize_selection_only:
-            raise ValueError(
-                "normalize_conditions and normalize_selection_only are mutually exclusive."
-            )
-
-    def fit(self, collocation_data: CollocationData, *, preselected_indices=None) -> GreKCollocator:
-        """Fit a set of grouped observations using global (flattened) indices."""
-        started = self._start()
-        if not isinstance(collocation_data, CollocationData):
-            raise TypeError("collocation_data must be CollocationData.")
-        data = collocation_data
-        evaluator = self.generalized_kernel_evaluator
-        config, options = self._prepare_fit(evaluator.kernel, preselected_indices)
-        normalize = config["normalize_conditions"]
-        evaluator.validate_observations(data)
-        diagonal = evaluator.assemble_diagonal(data)
-        if type(evaluator) is not GeneralizedKernelEvaluator:
-            diagonal = _checked_result(diagonal, (data.n_conditions,), "Generalized diagonal")
-        original_targets = targets = data.targets
-        scales = None
-        if normalize or config["normalize_selection_only"]:
-            if not np.all(np.isfinite(diagonal)) or np.any(diagonal <= 0):
-                raise ValueError(
-                    "Condition normalization requires a finite positive "
-                    "generalized-kernel diagonal."
-                )
-            scales = np.sqrt(diagonal)
-        if normalize:
-            diagonal = np.ones_like(diagonal)
-            targets = _divide_by_scales(targets, scales, name="Target normalization")
-
-        def column(index):
-            if type(evaluator) is GeneralizedKernelEvaluator:
-                raw = evaluator._column(data.observations, index)
-            else:
-                raw = _checked_result(
-                    evaluator.assemble_column(data, index),
-                    (data.n_conditions,),
-                    "Generalized column",
-                )
-            if not normalize:
-                return raw
-            return raw / scales[index] / scales
-
+    @_fit_once
+    def fit(self, X, L, y, *, names=None, preselected_indices=None, step_observer=None):
+        started, config, options = self._prepare_fit(preselected_indices, step_observer)
+        try:
+            data = CollocationData(X, L, y, names)
+            for group in data.groups:
+                self.kernel.check_collocation_order(group.X, group.L)
+            diag = diagonal(self.kernel, data.groups)
+            targets = data.targets
+            scales = None
+            if config["normalize_conditions"]:
+                if np.any(diag <= 0):
+                    raise ValueError(
+                        "Condition normalization requires a positive diagonal."
+                    )
+                scales = np.sqrt(diag)
+                targets = _divide_by_scales(targets, scales, name="targets")
+                diag.fill(1.0)
+            elif np.any(diag < 0):
+                raise ValueError("Kernel diagonal must be nonnegative.")
+        except Exception as exc:
+            annotate_error(exc, "Collocation input and diagonal, n_selected=0")
+            raise
+        column = training_columns(self.kernel, data.groups, data.offsets, scales)
         result = fit_greedy_model(
-            targets=targets,
-            diagonal=diagonal,
-            column=column,
-            scales=scales,
-            normalize_conditions=normalize,
-            original_targets=original_targets,
-            **options,
+            targets=targets, diagonal=diag, column=column, **options
         )
-        indices = result.selected_indices
-        divisors = scales if normalize else np.ones(data.n_conditions)
-        selected_scales = divisors[indices]
-        observations = data.observations.restrict(indices)
-        coefficients = result.coefficients
-        if normalize:
-            coefficients = _divide_by_scales(
-                coefficients, selected_scales, name="Original representer coefficient"
+        indices, c = result.selected_indices, result.coefficients
+        if scales is not None:
+            c = _divide_by_scales(
+                c,
+                scales[indices],
+                indices=indices,
+                name=(
+                    f"coefficient scale restoration at iteration {result.retained_iteration}, "
+                    f"n_selected={result.n_terminal}"
+                ),
             )
-        expansion = KernelExpansion.from_generalized_kernel(evaluator, observations, coefficients)
-
-        available = {group.name: group.n_conditions for group in data.conditions}
-        counts = dict.fromkeys(available, 0)
-        names = data.condition_names[indices].tolist()
-        for name in names:
-            counts[name] += 1
-        self._publish(
+        groups, vectors = _selected_blocks(data, indices, c)
+        dim = groups[0].X.shape[1]
+        overview = {
+            "n_functionals": len(targets),
+            "dimension": dim,
+            "names": data.names,
+            "offsets": data.offsets,
+        }
+        return self._publish(
             started,
             config,
             result,
-            expansion,
             data,
-            _selected_condition_indices=indices,
-            _selected_representer_coefficients=result.coefficients,
-            _selected_condition_scales=selected_scales,
-            _selected_condition_names=names,
-            _condition_group_counts=dict(available=available, selected=counts),
-            _condition_scales_stats=_stats(divisors, include_values=False),
-            _data_dim=data.dim,
-            _collocation_data=data if config["retain_fit_state"] else None,
-            _condition_scales=divisors if config["retain_fit_state"] else None,
-            _verification_scales=scales if config["retain_fit_state"] else None,
-        )
-        return self
-
-    def _legacy_expansion(self):
-        # Old pickles stored compact blocks in training group order. Within
-        # each block, columns follow selection order, even for interleaved rows.
-        by_group = np.argsort(self._selected_condition_indices)
-        groups, positions = [], []
-        offset = 0
-        for points, functional, _ in self._selected_groups:
-            groups.append(ObservationGroup._from_bound(functional, points))
-            positions.append(np.sort(by_group[offset : offset + len(points)]))
-            offset += len(points)
-        coefficients = self._selected_representer_coefficients / self._selected_condition_scales
-        return KernelExpansion.from_generalized_kernel(
-            self.generalized_kernel_evaluator,
-            Observations(tuple(groups), tuple(positions)),
-            coefficients,
+            overview,
+            _dimension=dim,
+            _groups=groups,
+            _offsets=data.offsets,
+            _vectors=vectors,
+            _selected_kernel_coefficients=c,
+            _scales=scales if config["retain_fit_state"] else None,
         )
 
     @property
     def collocation_data_(self):
-        self._require_fit_state("collocation_data_")
-        return self._collocation_data
+        self._require_state()
+        return deepcopy(self._data)
 
     @property
-    def selected_condition_indices_(self):
-        self._require_fitted("selected_condition_indices_")
-        return self._selected_condition_indices.copy()
-
-    @property
-    def selected_representer_coefficients_(self):
-        """Return coefficients in the solve scale, in selection order."""
-        self._require_fitted("selected_representer_coefficients_")
-        return self._selected_representer_coefficients.copy()
-
-    @property
-    def selected_condition_scales_(self):
-        self._require_fitted("selected_condition_scales_")
-        return self._selected_condition_scales.copy()
-
-    @property
-    def condition_scales_(self):
-        self._require_fit_state("condition_scales_")
-        return self._condition_scales.copy()
-
-    def predict(self, collocation_points):
-        return self._predict(collocation_points)
-
-    def _basis_scales(self, k):
-        return self._selected_condition_scales[:k]
-
-    def _prefix_expansion(self, terms, k, coeff):
-        raw = _divide_by_scales(
-            coeff, self._basis_scales(k), name="Prefix representer coefficient"
+    def selected_points_(self):
+        self._require_fitted("selected_points_")
+        points = np.empty((self.n_selected_, self._dimension))
+        group_ids = np.searchsorted(self._offsets, self._selected_indices, side="right")
+        points[np.argsort(group_ids, kind="stable")] = np.concatenate(
+            [g.X for g in self._groups]
         )
-        return KernelExpansion.from_generalized_kernel(
-            terms.backend, terms.observations.restrict(np.arange(k)), raw
+        return points
+
+    def predict(self, X):
+        started = perf_counter()
+        values = product(
+            self.kernel, self._points(X), Operator(value=1), self._groups, self._vectors
+        )
+        return self._record_prediction(started, values)
+
+    def evaluate(self, M, Z):
+        points = self._points(Z)
+        if not isinstance(M, Operator):
+            raise TypeError("M must be an Operator.")
+        return product(
+            self.kernel, points, M._bind(*points.shape), self._groups, self._vectors
         )
 
-    def _verification_inputs(self):
-        data = self._collocation_data
-        observations = data.observations
-
-        def evaluate(expansion):
-            result = np.empty(observations.n_conditions)
-            for group, positions in zip(observations.groups, observations.positions):
-                result[positions] = expansion._evaluate_bound(Observations((group,)))
-            return result
-
-        return data.targets, evaluate, self._verification_scales
-
-    def evaluate(self, functional: LinearFunctional, collocation_points):
-        """Evaluate a functional without replacing the last point prediction record."""
-        self._require_fitted("evaluate")
-        return self.kernel_expansion_.evaluate(functional, collocation_points)
-
-    def _model_fields(self):
-        return dict(
-            n_selected_conditions=self.n_selected_,
-            n_selected_full=self.n_selected_full_,
-            retained_iteration=self.retained_iteration_,
-            selected_condition_indices=self._selected_condition_indices.tolist(),
-            selected_condition_names=self._selected_condition_names,
-            condition_group_counts=self._condition_group_counts,
-            representer_coefficients=_stats(self._selected_representer_coefficients),
-            condition_scales=self._condition_scales_stats,
-            selected_condition_scales=_stats(self._selected_condition_scales),
-        )
+    def get_kernel_expansion(self):
+        self._require_fitted("get_kernel_expansion")
+        return KernelExpansion._from_groups(self.kernel, self._groups, self._vectors)

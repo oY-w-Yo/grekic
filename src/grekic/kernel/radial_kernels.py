@@ -7,49 +7,64 @@ import warnings
 from abc import abstractmethod
 from dataclasses import dataclass
 from functools import lru_cache
-from itertools import product, tee
+from itertools import product
 from math import factorial
 from typing import Any
 
 import numpy as np
 
 from ..utils.distances import (
-    _check_metric,
     _direction_projection,
     _distance,
-    _point_pair,
+    _scaled_difference,
     _squared_distance,
 )
 from ..utils.validation import (
-    _as_finite_float_array,
     _checked_result,
-    as_valid_point_matrix,
     validate_nonnegative_float,
     validate_positive_int,
 )
-from .kernels import (
-    Kernel,
-    _apply_partials,
-    _BatchedPartials,
-    _contract_partials,
-    _indices,
-    _OperatorMethods,
-)
+from .kernels import Kernel, _BatchedPartials, _indices
+
+
+def _point_pair(X, Y):
+    return np.asarray(X, float), np.asarray(Y, float)
 
 
 class _RadialBlock:
     """One ordered point block. F(n,k) = r**(2*k-n) phi^(k)(r²/2)."""
 
     def __init__(self, kernel, x, y, *, diagonal=False):
-        _check_metric(kernel.distance_metric)
         self.x, self.y = x, y
         self.kernel = kernel
         self.d = x.shape[1]
         self.diagonal = diagonal
-        self.r = np.zeros(len(x)) if diagonal else _distance(x, y)
-        self._make_factor = kernel._factor_function(self.r)
+        # Matérn uses gamma*r. Keep directions and radii in the same units
+        # when r itself need not be representable.
+        self.scale = 1.0
+        if (
+            isinstance(kernel, _HalfIntegerMatern)
+            and 0 < kernel.gamma < 1
+            and not _square_first(kernel.gamma * kernel.gamma)
+        ):
+            self.scale = kernel.gamma
+        if not diagonal:
+            self.r = (
+                _distance(x, y, scale=self.scale)
+                if self.scale != 1
+                else _distance(x, y)
+            )
+        elif x is y:
+            self.r = np.zeros(len(x))
+        else:
+            self.r = np.hypot.reduce(_scaled_difference(x, y, self.scale), axis=1)
+        if self.scale != 1:
+            self._make_factor = kernel._scaled_factors(self.r)
+        else:
+            self._make_factor = kernel._factor_function(self.r)
         self.factors = {}
         self.coordinates = {}
+        self.hermite = {}
 
     def factor(self, n, k):
         key = (n, k)
@@ -63,13 +78,30 @@ class _RadialBlock:
 
     def unit_coordinate(self, i):
         if i not in self.coordinates:
-            self.coordinates[i] = self._unit(self.x[:, i, None] - self.y[:, i])
+            a = self.x[:, i] if self.diagonal else self.x[:, i, None]
+            self.coordinates[i] = self._unit(
+                _scaled_difference(a, self.y[:, i], self.scale)
+            )
         return self.coordinates[i]
 
     def project(self, directions, *, second=False):
+        if self.scale != 1:
+            out = np.zeros_like(self.r)
+            for i in range(self.d):
+                weight = (
+                    directions[:, i]
+                    if self.diagonal or second
+                    else directions[:, i, None]
+                )
+                out += self.unit_coordinate(i) * weight
+            return out
         if self.diagonal:
-            return np.zeros_like(self.r)
-        return self._unit(_direction_projection(self.x, self.y, directions, second=second))
+            if self.x is self.y:
+                return np.zeros_like(self.r)
+            return self._unit(np.einsum("ij,ij->i", self.x - self.y, directions))
+        return self._unit(
+            _direction_projection(self.x, self.y, directions, second=second)
+        )
 
     def apply(self, left, right):
         """Contract (a I + b·∇ + c Δ) on each side, without a stack of pair blocks."""
@@ -82,19 +114,7 @@ class _RadialBlock:
             c = c[:, None] if c is not None else None
         out = np.zeros_like(self.r)
         if a is not None and p is not None:
-            # For small inverse lengths the argument γr can fit even when
-            # r itself does not. Use the same scaled norm as point evaluation.
-            k = self.kernel
-            if (
-                not self.diagonal
-                and type(k) in _BUILTIN_RADIAL
-                and type(k) is not GaussianKernel
-                and not _square_first(k.gamma * k.gamma)
-            ):
-                value = k.eval(self.x, self.y)
-            else:
-                value = f(0, 0)
-            out += a * p * value
+            out += a * p * f(0, 0)
         if b is not None:
             u = self.project(b)
             if p is not None:
@@ -128,7 +148,11 @@ class _RadialBlock:
                 out += t * u * grad_lap
             if cq:
                 out -= c * v * grad_lap
-        if c is not None and t is not None and (not self.diagonal or np.any((c != 0) & (t != 0))):
+        if (
+            c is not None
+            and t is not None
+            and (not self.diagonal or np.any((c != 0) & (t != 0)))
+        ):
             out += c * t * (d * (d + 2) * f(4, 2) + 2 * (d + 2) * f(4, 3) + f(4, 4))
         return out
 
@@ -136,6 +160,8 @@ class _RadialBlock:
         """Pair disjoint equal-coordinate derivatives in the radial chain rule."""
         counts = tuple(a + b for a, b in zip(alpha, beta))
         n = sum(counts)
+        if isinstance(self.kernel, GaussianKernel) and n > 4:
+            return self._hermite_partial(counts, sum(beta))
         out = np.zeros_like(self.r)
         for pairs in product(*(range(v // 2 + 1) for v in counts)):
             term = self.factor(n, n - sum(pairs)).copy()
@@ -148,18 +174,33 @@ class _RadialBlock:
             out += term
         return -out if sum(beta) % 2 else out
 
+    def _hermite_partial(self, counts, second_order):
+        root = np.sqrt(self.kernel.gamma)
+        out = self.factor(0, 0).copy()
+        for i, n in enumerate(counts):
+            if not n:
+                continue
+            if (i, n) not in self.hermite:
+                a = self.x[:, i] if self.diagonal else self.x[:, i, None]
+                z = root * (a - self.y[:, i])
+                coeff = np.zeros(n + 1)
+                coeff[n] = (-root) ** n
+                self.hermite[i, n] = np.polynomial.hermite.hermval(z, coeff)
+            out *= self.hermite[i, n]
+        return -out if second_order % 2 else out
+
 
 def _approximate_warning():
     warnings.warn(
         "Default radial finite differences may lose precision. "
-        "Provide analytic profile derivatives for differential observations.",
+        "Provide analytic profile derivatives for operator evaluation.",
         RuntimeWarning,
         stacklevel=3,
     )
 
 
 def _profile_difference(profile, r):
-    r = _as_finite_float_array(r, name="r")
+    r = np.asarray(r, float)
     h = 1e-8 * np.maximum(r, 1.0)
     upper = _checked_result(profile(r + h), r.shape, "Radial profile")
     lower = _checked_result(profile(r - h), r.shape, "Radial profile")
@@ -167,10 +208,8 @@ def _profile_difference(profile, r):
 
 
 @dataclass(frozen=True, kw_only=True)
-class RBFKernel(_OperatorMethods, Kernel):
+class RBFKernel(Kernel):
     """Radial profiles use Euclidean distances. Strict PD requires a declaration."""
-
-    distance_metric: str = "euclidean"
 
     @abstractmethod
     def evaluate_distances(self, r) -> np.ndarray:
@@ -186,77 +225,17 @@ class RBFKernel(_OperatorMethods, Kernel):
         _approximate_warning()
         return _profile_difference(self.evaluate_distances_gradient, r)
 
-    def gradient_wrt_first(self, X, Y):
-        x, y = _point_pair(X, Y)
-        _check_metric(self.distance_metric)
-        r = _distance(x, y)
-        first = _checked_result(self.evaluate_distances_gradient(r), r.shape, "Radial gradient")
-        diff = x[:, None, :] - y[None, :, :]
-        radius = r[:, :, None]
-        unit = np.divide(diff, radius, out=np.zeros_like(diff), where=radius != 0)
-        return first[:, :, None] * unit
-
-    def gradient_wrt_second(self, X, Y):
-        x, y = _point_pair(X, Y)
-        shape = (len(x), len(y), x.shape[1])
-        return -_checked_result(self.gradient_wrt_first(x, y), shape, "Kernel gradient")
-
-    def laplacian_wrt_first(self, X, Y):
-        x, y = _point_pair(X, Y)
-        _check_metric(self.distance_metric)
-        r = _distance(x, y)
-        first = _checked_result(self.evaluate_distances_gradient(r), r.shape, "Radial gradient")
-        second = _checked_result(
-            self.evaluate_distances_laplacian(r), r.shape, "Radial second derivative"
-        )
-        ratio = np.divide(first, r, out=second.copy(), where=r != 0)
-        return second + (x.shape[1] - 1) * ratio
-
-    def laplacian_wrt_second(self, X, Y):
-        x, y = _point_pair(X, Y)
-        return _checked_result(self.laplacian_wrt_first(x, y), (len(x), len(y)), "Kernel Laplacian")
-
-    def _uses_finite_differences(self, order_x, order_y):
-        """Keep legacy radial finite differences out of analytic operator paths."""
-        if (order_x, order_y) not in ((0, 2), (2, 0)):
-            return False
-        cls = type(self)
-        if cls.laplacian_wrt_first is not RBFKernel.laplacian_wrt_first:
-            return False
-        if order_y == 2 and cls.laplacian_wrt_second is not RBFKernel.laplacian_wrt_second:
-            return False
-        return (
-            cls.evaluate_distances_gradient is RBFKernel.evaluate_distances_gradient
-            or cls.evaluate_distances_laplacian is RBFKernel.evaluate_distances_laplacian
-        )
-
-    def _radial_derivatives(self, r_sq, *, max_order):
-        """Compatibility hook for external kernels supplying analytic derivatives."""
-        raise NotImplementedError(f"{type(self).__name__} has no analytic radial factors.")
-
-    def _factor_function(self, r):
-        def factor(n, k):
-            if k == 0:
-                return _checked_result(self.evaluate_distances(r), r.shape, "Radial profile")
-            legacy = _checked_result(
-                self._radial_derivatives(r * r, max_order=k)[k], r.shape, "Radial factor"
-            )
-            old_power = max(0, 2 * k - 4)
-            return legacy * r ** (2 * k - n - old_power)
-
-        return factor
-
-    def _eval_named(self, X, Y, left, right, *, diagonal=False):
-        x, y = _point_pair(X, Y)
-        return _RadialBlock(self, x, y, diagonal=diagonal).apply(left, right)
-
     def eval(self, X, Y):
-        _check_metric(self.distance_metric)
         x, y = _point_pair(X, Y)
         if type(self) in _BUILTIN_RADIAL:
             return self._eval_points(x, y)
         r = _distance(x, y)
         return _checked_result(self.evaluate_distances(r), r.shape, "Radial profile")
+
+    def _checked_eval(self, X, Y):
+        if type(self).eval is RBFKernel.eval:
+            return self.eval(X, Y)  # eval already validates an external radial profile.
+        return super()._checked_eval(X, Y)
 
     def eval_prod(self, X, Y, v, chunk_size=None) -> np.ndarray:
         """Evaluate ``K(X, Y) @ v`` with optional row-chunking.
@@ -274,24 +253,8 @@ class RBFKernel(_OperatorMethods, Kernel):
           4. No chunking when none of the above produces a value smaller
              than ``n``.
         """
-        X_arr = as_valid_point_matrix(X, name="X")
-        Y_arr = as_valid_point_matrix(Y, name="Y")
-        v_arr = _as_finite_float_array(v, name="v").reshape(-1)
-
-        m = Y_arr.shape[0]
-        d = X_arr.shape[1]
-
-        if d != Y_arr.shape[1]:
-            raise ValueError(
-                "X and Y must have the same feature dimension; "
-                f"got X.shape={X_arr.shape} and Y.shape={Y_arr.shape}."
-            )
-        if m != v_arr.shape[0]:
-            raise ValueError(
-                f"v length must match Y.shape[0]; got len(v)={v_arr.shape[0]} and Y.shape[0]={m}."
-            )
-
-        _check_metric(self.distance_metric)
+        X_arr, Y_arr = _point_pair(X, Y)
+        v_arr = np.asarray(v, float)
         if chunk_size is not None:
             chunk_size = validate_positive_int(chunk_size, name="chunk_size")
         return self._product(X_arr, Y_arr, v_arr, chunk_size)
@@ -325,15 +288,20 @@ class RBFKernel(_OperatorMethods, Kernel):
         def block(x):
             if type(self) in _BUILTIN_RADIAL:
                 return self._eval_points(x, Y_arr)
-            return _checked_result(self.eval(x, Y_arr), (len(x), m))
+            return self._checked_eval(x, Y_arr)
+
+        def multiply(x):
+            matrix = block(x)
+            with np.errstate(over="raise", invalid="raise"):
+                return matrix @ v_arr
 
         if chunk_size >= n:
-            return block(X_arr) @ v_arr
+            return multiply(X_arr)
 
         out = np.empty(n, dtype=float)
         for start in range(0, n, chunk_size):
             part = slice(start, start + chunk_size)
-            out[part] = block(X_arr[part]) @ v_arr
+            out[part] = multiply(X_arr[part])
         return out
 
     def diagonal(self, X) -> np.ndarray:
@@ -341,16 +309,9 @@ class RBFKernel(_OperatorMethods, Kernel):
 
         A custom evaluation may no longer depend on distance alone.
         """
-        X_arr = as_valid_point_matrix(X, name="X")
-        _check_metric(self.distance_metric)
-        if type(self).eval is not RBFKernel.eval and type(self).diagonal is RBFKernel.diagonal:
-            return self._diagonal_from_values(X_arr)
-        values = self.evaluate_distances(np.zeros(1))
-        if type(self) not in _BUILTIN_RADIAL:
-            # A scalar also unambiguously represents the single evaluation at zero.
-            values = _checked_result(np.atleast_1d(values), (1,), "Radial profile")
-        value0 = values[0]
-        return np.full(X_arr.shape[0], value0, dtype=float)
+        if type(self) in _BUILTIN_RADIAL:
+            return np.ones(len(X))
+        return super().diagonal(X)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -370,7 +331,7 @@ class _AnalyticRBF(_BatchedPartials, RBFKernel):
         object.__setattr__(self, "is_spd", bool(declared and (not builtin or g > 0)))
 
     @property
-    def max_observation_order(self):
+    def max_collocation_order(self):
         if type(self) not in _BUILTIN_RADIAL:
             return None
         if not self.gamma or type(self) is GaussianKernel:
@@ -378,69 +339,114 @@ class _AnalyticRBF(_BatchedPartials, RBFKernel):
         return self._smoothness
 
     def is_spd_on(self, points):
-        _check_metric(self.distance_metric)
         if type(self) in _BUILTIN_RADIAL and self.gamma == 0:
-            return len(as_valid_point_matrix(points, name="points")) == 1
+            return len(points) == 1
         return super().is_spd_on(points)
 
     def __setstate__(self, state):
+        state.pop("distance_metric", None)
         self.__dict__.update(state)
         self.__post_init__()
-
-    @property
-    def _stationary_diagonal(self):
-        return type(self) in _BUILTIN_RADIAL
 
     def _training_columns(self, points):
         if type(self) in _BUILTIN_RADIAL:
             return _radial_columns(self, points)
         return super()._training_columns(points)
 
-    def _operator_batch(self, x, y, requests):
-        """Share radial factors across transformed partials, respecting overrides."""
+    def op_eval(self, X, Y, L, M):
+        """Return (n,m) with L at X[i] on argument one and M at Y[j] on two."""
         if type(self) not in _BUILTIN_RADIAL:
-            yield from super()._operator_batch(x, y, requests)
-            return
-        stream, terms = tee((tuple(a.partials()), tuple(b.partials())) for a, b in requests)
-        orders = ((i, j) for l, r in stream for i, _ in l for j, _ in r)
-        blocks = iter(self.partial_derivatives(x, y, orders))
-        for left, right in terms:
-            result = np.zeros((len(x), len(y)))
-            for _, p in left:
-                for _, q in right:
-                    block = _checked_result(next(blocks), result.shape)
-                    result += p[:, None] * block * q
-            yield result
+            return super().op_eval(X, Y, L, M)
+        with np.errstate(over="raise", invalid="raise"):
+            return self._operators(X, Y, L, M, False)
 
-    def _eval_operators(self, x, y, a, b, *, diagonal=False):
+    def op_cross_diagonal(self, X, Y, L, M):
+        """Return (n,) with L on X[i] and M on Y[i] for equal-length inputs."""
         if type(self) not in _BUILTIN_RADIAL:
-            return super()._eval_operators(x, y, a, b, diagonal=diagonal)
-        left, right = a.compact(), b.compact()
-        if left is not None and right is not None:
-            return self._eval_named(x, y, left, right, diagonal=diagonal)
-        return _contract_partials(self, tuple(a.partials()), x, tuple(b.partials()), y, diagonal)
+            return super().op_cross_diagonal(X, Y, L, M)
+        with np.errstate(over="raise", invalid="raise"):
+            return self._operators(X, Y, L, M, True)
 
-    def _eval_named(self, X, Y, left, right, *, diagonal=False):
-        if type(self) not in _BUILTIN_RADIAL:
-            x, y = _point_pair(X, Y)
-            return _apply_partials(self, x, y, left, right, diagonal)
-        # Pure value combinations use the same scaled distance as eval().
-        # For a constant base only value terms survive, including derivatives
-        # of the weights after applying the product rule.
-        if self.gamma and any(t is not None for t in (*left[1:], *right[1:])):
-            return super()._eval_named(X, Y, left, right, diagonal=diagonal)
-        _check_metric(self.distance_metric)
+    def _operators(self, X, Y, L, M, diagonal):
         x, y = _point_pair(X, Y)
-        a, b = left[0], right[0]
-        if a is None or b is None:
-            return np.zeros(len(x) if diagonal else (len(x), len(y)))
-        if diagonal:
-            return a * self.diagonal(x) * b
-        return a[:, None] * self.eval(x, y) * b
+        L._bind(*x.shape)
+        M._bind(*y.shape)
+        shape = (len(x),) if diagonal else (len(x), len(y))
+        if not x.size or not y.size:
+            return np.zeros(shape)
+        if self.gamma and type(self) is not GaussianKernel:
+            a = L._orders(*x.shape)
+            b = M._orders(*y.shape)
+            if diagonal:
+                valid = (a >= 0) & (b >= 0)
+                if not valid.any():
+                    return np.zeros(shape)
+                order = (a[valid] + b[valid]).max()
+            else:
+                if a.max() < 0 or b.max() < 0:
+                    return np.zeros(shape)
+                order = a.max() + b.max()
+            self._check_orders(order)
+
+        if not L.partials and not M.partials:
+            left = _compact(L, x.shape)
+            right = _compact(M, y.shape)
+            if not self.gamma or all(v is None for v in (*left[1:], *right[1:])):
+                a, b = left[0], right[0]
+                if a is None or b is None:
+                    return np.zeros(shape)
+                if not diagonal:
+                    return a[:, None] * self.eval(x, y) * b
+                if x is y or not self.gamma:
+                    return a * b
+            else:
+                return _RadialBlock(self, x, y, diagonal=diagonal).apply(left, right)
+
+        # Only the built-in families can combine overlapping contributions.
+        left = L._merged(x.shape[1])
+        right = M._merged(y.shape[1])
+        out = np.zeros(shape)
+        block = None
+        for alpha, a in left.items():
+            for beta, b in right.items():
+                if diagonal and not np.any((np.asarray(a) != 0) & (np.asarray(b) != 0)):
+                    continue
+                if not self.gamma:
+                    if any(alpha + beta):
+                        continue
+                    term = 1.0
+                else:
+                    self._check_partial(alpha, beta)
+                    if block is None:
+                        block = _RadialBlock(self, x, y, diagonal=diagonal)
+                    term = block.partial(alpha, beta)
+                out += (
+                    a * term * b
+                    if diagonal
+                    else np.asarray(a).reshape(-1, 1) * term * b
+                )
+        return out
+
+    def _check_orders(self, order):
+        if order > 2 * self._smoothness:
+            raise ValueError(
+                f"{self.name} supports total order <= {2 * self._smoothness}, got {order}."
+            )
+
+    def _check_partial(self, alpha, beta):
+        if isinstance(self, GaussianKernel):
+            return
+        self._check_orders(sum(alpha) + sum(beta))
+        if max(sum(alpha), sum(beta)) > 2:
+            raise NotImplementedError(
+                f"{self.name} lacks partial alpha={alpha}, beta={beta}."
+            )
 
     def _has_custom_values(self):
         cls = type(self)
-        profile = GaussianKernel if isinstance(self, GaussianKernel) else _HalfIntegerMatern
+        profile = (
+            GaussianKernel if isinstance(self, GaussianKernel) else _HalfIntegerMatern
+        )
         return (
             cls.eval is not RBFKernel.eval
             or cls.evaluate_distances is not profile.evaluate_distances
@@ -458,57 +464,53 @@ class _AnalyticRBF(_BatchedPartials, RBFKernel):
             for alpha, beta in requests:
                 yield Kernel.partial_derivative(self, X, Y, alpha, beta)
             return
-        yield from self._profile_partials(X, Y, requests)
-
-    def gradient_wrt_first(self, X, Y):
-        if type(self) not in _BUILTIN_RADIAL:
-            return self._gradient_from_partials(*_point_pair(X, Y), second=False)
-        if self.gamma:
-            return super().gradient_wrt_first(X, Y)
-        _check_metric(self.distance_metric)
         x, y = _point_pair(X, Y)
-        return np.zeros((len(x), len(y), x.shape[1]))
-
-    def gradient_wrt_second(self, X, Y):
-        if type(self) not in _BUILTIN_RADIAL:
-            return self._gradient_from_partials(*_point_pair(X, Y), second=True)
-        return -self.gradient_wrt_first(X, Y)
-
-    def _radial_derivatives(self, r_sq, *, max_order):
-        """Legacy tuple for extensions. Spatial derivatives use scaled factors."""
-        _check_metric(self.distance_metric)
-        r = np.sqrt(_as_finite_float_array(r_sq, name="r_sq"))
-        f = self._factor_function(r)
-        return tuple(f(min(2 * k, 4), k) for k in range(max_order + 1))
-
-    def laplacian_wrt_first(self, X, Y):
-        return self._pair(X, Y, 2, 0)
-
-    def laplacian_wrt_second(self, X, Y):
-        return self._pair(X, Y, 0, 2)
+        block = None
+        value = None
+        for alpha, beta in requests:
+            alpha, beta = _indices(alpha, beta, x.shape[1])
+            if not any(alpha + beta):
+                if value is None:
+                    value = self._checked_eval(x, y)
+                yield value.copy()
+                continue
+            elif not self.gamma:
+                yield np.zeros((len(x), len(y)))
+                continue
+            self._check_partial(alpha, beta)
+            if block is None:
+                block = _RadialBlock(self, x, y)
+            yield _checked_result(
+                block.partial(alpha, beta), (len(x), len(y)), "Radial partial"
+            )
 
     def evaluate_distances_gradient(self, r):
         if (
             self._has_custom_values()
-            and type(self).evaluate_distances_gradient is _AnalyticRBF.evaluate_distances_gradient
+            and type(self).evaluate_distances_gradient
+            is _AnalyticRBF.evaluate_distances_gradient
         ):
-            raise NotImplementedError(f"{type(self).__name__} has no radial gradient formula.")
-        return self._factor_function(_as_finite_float_array(r, name="r"))(1, 1)
+            raise NotImplementedError(
+                f"{type(self).__name__} has no radial gradient formula."
+            )
+        return self._factor_function(np.asarray(r, float))(1, 1)
 
     def evaluate_distances_laplacian(self, r):
         if (
             self._has_custom_values()
-            and type(self).evaluate_distances_laplacian is _AnalyticRBF.evaluate_distances_laplacian
+            and type(self).evaluate_distances_laplacian
+            is _AnalyticRBF.evaluate_distances_laplacian
         ):
-            raise NotImplementedError(f"{type(self).__name__} has no radial Laplacian formula.")
-        f = self._factor_function(_as_finite_float_array(r, name="r"))
+            raise NotImplementedError(
+                f"{type(self).__name__} has no radial Laplacian formula."
+            )
+        f = self._factor_function(np.asarray(r, float))
         return f(2, 1) + f(2, 2)
 
     def get_params(self):
         return {
             "kernel_type": self.name,
             "gamma": self.gamma,
-            "distance_metric": self.distance_metric,
         }
 
 
@@ -531,12 +533,15 @@ def _gaussian_profile(s):
     return np.exp(s, out=s)
 
 
-def _gaussian_slope_term(value, scaled, order):
-    """Multiply by (-2 gamma z)^order, applying the exponential first."""
-    # When gamma*z itself overflows, the Gaussian tail vanishes.
-    slope = np.where(np.isfinite(scaled), scaled, 0.0)
-    product = value * slope
-    return -2 * product if order == 1 else 4 * (product * slope)
+def _compact(op, shape):
+    def broadcast(a, target):
+        return np.broadcast_to(a, target) if a is not None and np.any(a) else None
+
+    return (
+        broadcast(op.value, shape[0]),
+        broadcast(op.gradient, shape),
+        broadcast(op.laplacian, shape[0]),
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -563,7 +568,7 @@ class GaussianKernel(_AnalyticRBF):
             return _gaussian_profile(exponent)
 
     def evaluate_distances(self, r):
-        r = _as_finite_float_array(r, name="r")
+        r = np.asarray(r, float)
         with np.errstate(over="ignore", under="ignore"):
             return _gaussian_profile(np.asarray(self.gamma * r * r))
 
@@ -571,68 +576,43 @@ class GaussianKernel(_AnalyticRBF):
         g = self.gamma
         with np.errstate(over="ignore", under="ignore"):
             scaled = g * r if g else np.zeros_like(r)
-            value = _gaussian_profile(np.asarray(scaled * r)) if g else np.ones_like(r)
+            s = scaled * r if g else np.zeros_like(r)
+            # Compute gamma*exp(-s) directly for growing scales, uniformly
+            # over the entire profile. Preserve the analytic limit at zero.
+            if g > 1:
+                curvature = np.asarray(np.exp(np.log(g) - s))
+                np.copyto(curvature, g, where=s == 0)
+            else:
+                value = np.exp(-s)
+                curvature = g * value
+            radius, square = r, s
+            finite = np.isfinite(s)
+            if not finite.all():
+                radius = np.where(finite, r, 0.0)
+                square = np.where(finite, s, 0.0)
 
         def factor(n, k):
             if k == 0:
-                return value
-            if g == 0:
+                # The profile is not needed for pure derivative requests.
+                with np.errstate(under="ignore"):
+                    return np.exp(-s) if g > 1 else value
+            if not g:
                 return np.zeros_like(r)
-            # Apply the exponential before the factor two. Forming 2*gamma*r
-            # first can overflow even with finite gamma*r and vanishing tail.
-            if n in (1, 2):
-                if k == 1 and n == 2:
-                    return -2 * (value * g)
-                return _gaussian_slope_term(value, scaled, n)
-            block = value
-            for _ in range(n - k):
-                block = block * (-2 * g)
-            for _ in range(2 * k - n):
-                block = block * (-2 * g) * np.where(np.isfinite(r), r, 0.0)
-            return block
+            with np.errstate(under="ignore"):
+                if n == 1:
+                    if g > 1:
+                        return -2 * (curvature * radius)
+                    return -2 * ((g * radius) * value)
+                if n == 2:
+                    return -2 * curvature if k == 1 else 4 * (curvature * square)
+                block = curvature
+                for _ in range(k - 1):
+                    block = block * g
+                for _ in range(2 * k - n):
+                    block = block * radius
+                return block * (-2) ** k
 
         return factor
-
-    def _profile_partials(self, X, Y, requests):
-        """Retain high-order Hermite derivatives and cache only requested factors."""
-        x, y = _point_pair(X, Y)
-        _check_metric(self.distance_metric)
-        custom = type(self) not in _BUILTIN_RADIAL and self._has_custom_values()
-        phi = None
-        root = np.sqrt(self.gamma)
-        factors = {}
-        for alpha, beta in requests:
-            alpha, beta = _indices(alpha, beta, x.shape[1])
-            if custom and not any(alpha + beta):
-                yield self.eval(x, y)
-                continue
-            if phi is None:
-                # A super() call differentiates the Gaussian, even for shifted profiles.
-                phi = self._eval_points(x, y)
-            block = phi.copy()
-            if self.gamma == 0:
-                if any(alpha) or any(beta):
-                    block.fill(0.0)
-                yield block
-                continue
-            for i, (a, b) in enumerate(zip(alpha, beta)):
-                n = a + b
-                if not n:
-                    continue
-                if n <= 2:
-                    if (i, 1) not in factors:
-                        with np.errstate(over="ignore"):
-                            factors[i, 1] = self.gamma * (x[:, i, None] - y[:, i])
-                    term = _gaussian_slope_term(block, factors[i, 1], n)
-                    block = term if n == 1 else term - 2 * (block * self.gamma)
-                    continue
-                if (i, n) not in factors:
-                    z = root * (x[:, i, None] - y[:, i])
-                    coeff = np.zeros(n + 1)
-                    coeff[n] = (-root) ** n
-                    factors[i, n] = np.polynomial.hermite.hermval(z, coeff)
-                block *= factors[i, n]
-            yield -block if sum(beta) % 2 else block
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -643,7 +623,6 @@ class GaussianKernel(_AnalyticRBF):
             "parameter_convention": "gamma is the coefficient in exp(-gamma * r^2)",
             "parameters": {
                 "gamma": self.gamma,
-                "distance_metric": self.distance_metric,
             },
         }
 
@@ -680,7 +659,9 @@ def _matern_profile(a):
         if coefficients == (1, 1) and divisor == 1:
             polynomial = 1 + radius
         else:
-            polynomial = np.polynomial.polynomial.polyval(radius, coefficients) / divisor
+            polynomial = (
+                np.polynomial.polynomial.polyval(radius, coefficients) / divisor
+            )
         with np.errstate(under="ignore"):
             return polynomial * exponential
 
@@ -695,7 +676,9 @@ class MaternKernel(RBFKernel):
 
     def __post_init__(self):
         super().__post_init__()
-        object.__setattr__(self, "gamma", validate_nonnegative_float(self.gamma, name="gamma"))
+        object.__setattr__(
+            self, "gamma", validate_nonnegative_float(self.gamma, name="gamma")
+        )
 
     @property
     def name(self):
@@ -704,14 +687,6 @@ class MaternKernel(RBFKernel):
 
 class _HalfIntegerMatern(_AnalyticRBF, MaternKernel):
     """Concrete families specify integer polynomial numerators and smoothness."""
-
-    @property
-    def _max_total_order(self):
-        return 2 * self._smoothness if self.gamma and type(self) in _BUILTIN_RADIAL else None
-
-    @property
-    def _gram_partial_limit(self):
-        return 2 if self.gamma and type(self) in _BUILTIN_RADIAL else np.inf
 
     def _eval_points(self, x, y):
         if self.gamma == 0:
@@ -726,18 +701,22 @@ class _HalfIntegerMatern(_AnalyticRBF, MaternKernel):
             return _matern_profile(a)(self._polynomial, self._polynomial[0])
 
     def evaluate_distances(self, r):
-        r = _as_finite_float_array(r, name="r")
+        r = np.asarray(r, float)
         return self._factor_function(r)(0, 0)
 
     def _factor_function(self, r):
         g = self.gamma
         with np.errstate(over="ignore"):
             a = g * r if g else np.zeros_like(r)
+        return self._scaled_factors(a)
+
+    def _scaled_factors(self, a):
+        g = self.gamma
         evaluate = _matern_profile(a)
 
         def factor(n, k):
             if not g:
-                return np.zeros_like(r) if n else np.ones_like(r)
+                return np.zeros_like(a) if n else np.ones_like(a)
             if n > min(4, 2 * self._smoothness):
                 method = "bilaplacian" if n == 4 else "mixed derivative"
                 raise NotImplementedError(
@@ -748,30 +727,6 @@ class _HalfIntegerMatern(_AnalyticRBF, MaternKernel):
 
         return factor
 
-    def _profile_partials(self, X, Y, requests):
-        x, y = _point_pair(X, Y)
-        _check_metric(self.distance_metric)
-        block = None
-        for alpha, beta in requests:
-            alpha, beta = _indices(alpha, beta, x.shape[1])
-            order = sum(alpha) + sum(beta)
-            if not order:
-                yield self.eval(x, y)
-                continue
-            if self.gamma == 0:
-                yield np.zeros((len(x), len(y)))
-                continue
-            # Single-sided Hessian entries of Matérn 3/2 exist even though
-            # second-order observations cannot be used on both sides.
-            if max(sum(alpha), sum(beta)) > 2 or order > 2 * self._smoothness:
-                raise NotImplementedError(
-                    f"{type(self).__name__} does not implement partial_derivative"
-                    f"(alpha={alpha}, beta={beta}) of total order {order}."
-                )
-            if block is None:
-                block = _RadialBlock(self, x, y)
-            yield block.partial(alpha, beta)
-
     def to_dict(self):
         return {
             "kernel_type": self.name,
@@ -781,7 +736,6 @@ class _HalfIntegerMatern(_AnalyticRBF, MaternKernel):
             "parameter_convention": "gamma = inverse length scale",
             "parameters": {
                 "gamma": self.gamma,
-                "distance_metric": self.distance_metric,
             },
         }
 
@@ -831,9 +785,7 @@ class Matern92Kernel(_HalfIntegerMatern):
 
     _smoothness = 4
     _polynomial = (105, 105, 45, 10, 1)
-    _formula = (
-        "(1 + gamma*r + 3*(gamma*r)^2/7 + 2*(gamma*r)^3/21 + (gamma*r)^4/105) * exp(-gamma*r)"
-    )
+    _formula = "(1 + gamma*r + 3*(gamma*r)^2/7 + 2*(gamma*r)^3/21 + (gamma*r)^4/105) * exp(-gamma*r)"
 
     @property
     def name(self):
@@ -851,7 +803,6 @@ _BUILTIN_RADIAL = (
 
 def _radial_columns(kernel, points):
     """Reuse a single displacement buffer for the duration of a fit."""
-    _check_metric(kernel.distance_metric)
 
     def general(j):
         return kernel._eval_points(points, points[j : j + 1])[:, 0]
@@ -863,7 +814,7 @@ def _radial_columns(kernel, points):
     if not _square_first(gamma if gaussian else gamma * gamma):
         return general
     # Keep the training layout. Even changing the stride of a two-term
-    # reduction can alter the last bit, and hence a later near-tied pivot.
+    # reduction can alter the last bit, and hence a later near-tie in greedy selection.
     delta = np.empty_like(points)
     d = points.shape[1]
     by_coordinate = len(points) >= 1024 and d in (2, 3) and points.flags.c_contiguous

@@ -13,8 +13,15 @@ from grekic.greedy import (
 
 
 def test_finite_equal_log_scores_keep_the_first_record():
-    rows = [{"iteration": i, "n_selected": i, "selection_log_score": -800.0} for i in [1, 2]]
-    assert BestScoreModelSelectionRule("selection_log_score").select(rows).retained_iteration == 1
+    rows = [
+        {"iteration": i, "n_selected": i, "selection_log_score": -800.0} for i in [1, 2]
+    ]
+    assert (
+        BestScoreModelSelectionRule("selection_log_score")
+        .select(rows)
+        .retained_iteration
+        == 1
+    )
 
 
 def test_log_zero_is_legal_only_for_log_score_and_does_not_skip_validation():
@@ -110,7 +117,9 @@ def test_empty_records_raise_clear_error():
 
 
 def test_factory_supports_keep_last_and_best_score():
-    assert isinstance(model_selection_rule_from_config("keep_last"), KeepLastModelSelectionRule)
+    assert isinstance(
+        model_selection_rule_from_config("keep_last"), KeepLastModelSelectionRule
+    )
     best = model_selection_rule_from_config("best_score", score_name="custom_score")
     assert isinstance(best, BestScoreModelSelectionRule)
     assert best.score_name == "custom_score"

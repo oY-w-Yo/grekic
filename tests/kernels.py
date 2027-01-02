@@ -3,10 +3,10 @@
 import numpy as np
 
 from grekic.kernel import (
-    DifferentiableFunction,
+    DerivativeUnavailableError,
     GaussianKernel,
     Kernel,
-    MultiplicativelyWeightedKernel,
+    WeightedKernel,
 )
 
 
@@ -56,14 +56,10 @@ def laplacians_from_partials(kernel, x, y):
     return first, second, both
 
 
-class FirstCoordinateWeight(DifferentiableFunction):
+class FirstCoordinateWeight:
     """The two-dimensional test weight ``w(x) = x_1``."""
 
-    def __init__(self) -> None:
-        super().__init__(dimension=2)
-
-    def _evaluate_derivative(self, argument, multi_index, cache):
-        del cache
+    def __call__(self, argument, multi_index):
         points = np.asarray(argument, dtype=float)
         if multi_index == (0, 0):
             return points[:, 0]
@@ -72,7 +68,7 @@ class FirstCoordinateWeight(DifferentiableFunction):
         return np.zeros(len(points), dtype=float)
 
 
-class QuadraticWeight(DifferentiableFunction):
+class QuadraticWeight:
     """The two-dimensional test weight ``w(x) = x_1**2 * x_2**2``.
 
     Unlike ``FirstCoordinateWeight``, this weight has a nonzero Laplacian and
@@ -80,11 +76,7 @@ class QuadraticWeight(DifferentiableFunction):
     product rule.
     """
 
-    def __init__(self) -> None:
-        super().__init__(dimension=2)
-
-    def _evaluate_derivative(self, argument, multi_index, cache):
-        del cache
+    def __call__(self, argument, multi_index):
         points = np.asarray(argument, dtype=float)
         x1 = points[:, 0]
         x2 = points[:, 1]
@@ -105,8 +97,20 @@ class QuadraticWeight(DifferentiableFunction):
         )
 
 
-def first_coordinate_kernel() -> MultiplicativelyWeightedKernel:
-    return MultiplicativelyWeightedKernel(
+def first_coordinate_kernel() -> WeightedKernel:
+    return WeightedKernel(
         base_kernel=GaussianKernel(gamma=0.7),
         weight=FirstCoordinateWeight(),
     )
+
+
+class AnalyticWeight:
+    def __init__(self, dimension, derivatives):
+        self.dimension = dimension
+        self.derivatives = derivatives
+
+    def __call__(self, X, alpha):
+        assert len(alpha) == self.dimension
+        if alpha not in self.derivatives:
+            raise DerivativeUnavailableError(f"missing derivative {alpha}")
+        return self.derivatives[alpha](X)

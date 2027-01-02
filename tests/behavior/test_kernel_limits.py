@@ -9,23 +9,22 @@ import pytest
 
 from grekic import (
     BetaGreedyPointSelectionRule,
-    CollocationData,
-    FunctionalConditions,
     GreKCollocator,
     GreKInterpolator,
     KeepLastModelSelectionRule,
+    KernelExpansion,
 )
 from grekic.kernel import (
-    AnalyticDifferentiableFunction,
-    DirectionalDerivativeFunctional,
     GaussianKernel,
-    GeneralizedKernelEvaluator,
     Matern32Kernel,
     Matern52Kernel,
     Matern72Kernel,
     Matern92Kernel,
-    MultiplicativelyWeightedKernel,
+    Operator,
+    WeightedKernel,
 )
+
+from ..kernels import AnalyticWeight
 
 
 def _reference(family, gamma, x, y, alpha, beta, weighted):
@@ -73,7 +72,7 @@ def test_analytic_mixed_partials_and_off_diagonal_coincidences(family, weighted)
     Y = np.array([[0.3, -0.25], [0.2, 0.6]])
     k = family(gamma=1.6)
     if weighted:
-        weight = AnalyticDifferentiableFunction(
+        weight = AnalyticWeight(
             dimension=2,
             derivatives={
                 (0, 0): lambda x: x[:, 0] ** 2 + x[:, 1],
@@ -84,7 +83,7 @@ def test_analytic_mixed_partials_and_off_diagonal_coincidences(family, weighted)
                 (0, 2): lambda x: np.zeros(len(x)),
             },
         )
-        k = MultiplicativelyWeightedKernel(base_kernel=k, weight=weight)
+        k = WeightedKernel(base_kernel=k, weight=weight)
     orders = [(0, 0), (1, 0), (0, 1)]
     if family is not Matern32Kernel:
         orders += [(1, 1), (2, 0), (0, 2)]
@@ -93,7 +92,10 @@ def test_analytic_mixed_partials_and_off_diagonal_coincidences(family, weighted)
     reference = {}
     for (alpha, beta), block in zip(requests, actual, strict=True):
         expected = np.array(
-            [[_reference(family, 1.6, x, y, alpha, beta, weighted) for y in Y] for x in X]
+            [
+                [_reference(family, 1.6, x, y, alpha, beta, weighted) for y in Y]
+                for x in X
+            ]
         )
         reference[alpha, beta] = expected
         # The largest fourth-order term here is of order 10.
@@ -107,7 +109,9 @@ def test_analytic_mixed_partials_and_off_diagonal_coincidences(family, weighted)
     allowance = 16 * np.finfo(float).eps * (np.abs(value) @ np.abs(v))
     assert np.all(np.abs(k.eval_prod(X, Y, v) - expected) <= allowance)
     if not weighted:
-        assert np.all(np.abs(k.eval_prod(X, Y, v, chunk_size=1) - expected) <= allowance)
+        assert np.all(
+            np.abs(k.eval_prod(X, Y, v, chunk_size=1) - expected) <= allowance
+        )
     np.testing.assert_allclose(k.eval(Y, X), value.T, atol=0, rtol=3e-15)
     np.testing.assert_allclose(k.diagonal(Y), value[[1, 0], [0, 1]], atol=0, rtol=3e-15)
 
@@ -121,10 +125,13 @@ def test_analytic_mixed_partials_and_off_diagonal_coincidences(family, weighted)
         for j, right in enumerate(axes)
     )
     np.testing.assert_allclose(
-        k.directional_second_derivative(X, Y, a, b), mixed, rtol=4e-14, atol=5e-14
+        k.op_eval(X, Y, Operator(gradient=a), Operator(gradient=b)),
+        mixed,
+        rtol=4e-14,
+        atol=5e-14,
     )
     np.testing.assert_allclose(
-        k.diagonal_directional_second(Y, a[[1, 0]], b),
+        k.op_cross_diagonal(Y, Y, Operator(gradient=a[[1, 0]]), Operator(gradient=b)),
         mixed[[1, 0], [0, 1]],
         rtol=4e-14,
         atol=5e-14,
@@ -132,9 +139,14 @@ def test_analytic_mixed_partials_and_off_diagonal_coincidences(family, weighted)
     if family is not Matern32Kernel:
         hessian = [(2, 0), (0, 2)]
         bilap = sum(reference[i, j] for i, j in product(hessian, repeat=2))
-        np.testing.assert_allclose(k.bilaplacian(X, Y), bilap, rtol=5e-14, atol=1e-13)
         np.testing.assert_allclose(
-            k.diagonal_bilaplacian(Y),
+            k.op_eval(X, Y, Operator(laplacian=1), Operator(laplacian=1)),
+            bilap,
+            rtol=5e-14,
+            atol=1e-13,
+        )
+        np.testing.assert_allclose(
+            k.op_cross_diagonal(Y, Y, Operator(laplacian=1), Operator(laplacian=1)),
             bilap[[1, 0], [0, 1]],
             rtol=5e-14,
             atol=1e-13,
@@ -148,10 +160,14 @@ def test_matern_fourth_order_coincidence_limit(family, divisor):
     k = family(gamma=1.6)
     X = np.array([[0.2, 0.6], [0.0, 0.0]])
     expected = 8 * 1.6**4 / divisor
-    block = k.bilaplacian(X, X[::-1])
+    block = k.op_eval(X, X[::-1], Operator(laplacian=1), Operator(laplacian=1))
     assert math.isclose(block[0, 1], expected, rel_tol=2e-15)
     near = [[np.nextafter(0.2, 1.0), 0.6]]
-    assert math.isclose(k.bilaplacian(X, near)[0, 0], expected, rel_tol=2e-15)
+    assert math.isclose(
+        k.op_eval(X, near, Operator(laplacian=1), Operator(laplacian=1))[0, 0],
+        expected,
+        rel_tol=2e-15,
+    )
 
 
 def test_gaussian_high_order_hermite_terms_at_coincidence():
@@ -171,9 +187,9 @@ def test_fixed_gaussian_radius_preserves_hessian_sign(p):
     # g*h²=1. The mixed derivative has the opposite sign by translation invariance.
     for actual in (
         k.evaluate_distances_laplacian(y) / g,
-        k.laplacian_wrt_first(x, y) / g,
+        k.op_eval(x, y, Operator(laplacian=1), Operator(value=1)) / g,
         k.partial_derivative(x, y, (2,), (0,)) / g,
-        -k.directional_second_derivative(x, y, y, y),
+        -k.op_eval(x, y, Operator(gradient=y), Operator(gradient=y)),
     ):
         np.testing.assert_allclose(actual, 2 / math.e, rtol=2e-14, atol=0)
 
@@ -186,7 +202,13 @@ def test_gaussian_tail_has_representable_first_derivative():
     ref = 2 * g * h * math.exp(-200)
     for actual in (
         -k.evaluate_distances_gradient(y),
-        k.gradient_wrt_first(x, y),
+        np.stack(
+            [
+                k.op_eval(x, y, Operator(gradient=e), Operator(value=1))
+                for e in np.eye(np.shape(x)[1])
+            ],
+            axis=-1,
+        ),
         k.partial_derivative(x, y, (1,), (0,)),
     ):
         np.testing.assert_allclose(actual / ref, 1, rtol=1e-13, atol=0)
@@ -209,14 +231,19 @@ def test_gaussian_large_separation_keeps_unit_directional_gram(p):
     x = np.array([[0.0], [2.0**p]])
     v = np.full_like(x, 2.0**-257)
     k = GaussianKernel(gamma=2.0**513)
-    d = DirectionalDerivativeFunctional(v)
-    e = GeneralizedKernelEvaluator(k)
+    d = Operator(gradient=v)
     with np.errstate(invalid="raise", over="raise"):
-        np.testing.assert_array_equal(e.evaluate(d, x, d, x), np.eye(2))
-        np.testing.assert_array_equal(k.partial_derivative(x[:1], x[1:], (2,), (0,)), [[0.0]])
+        np.testing.assert_array_equal(k.op_eval(x, x, d, d), np.eye(2))
+        np.testing.assert_array_equal(
+            k.partial_derivative(x[:1], x[1:], (2,), (0,)), [[0.0]]
+        )
         model = GreKCollocator(
-            e, BetaGreedyPointSelectionRule(1.0), 2, KeepLastModelSelectionRule()
-        ).fit(CollocationData((FunctionalConditions("d", x, [1.0, 2.0], d),)))
+            k,
+            BetaGreedyPointSelectionRule(0.5),
+            2,
+            model_selection_rule=KeepLastModelSelectionRule(),
+            retain_fit_state=True,
+        ).fit(x, d, [1.0, 2.0])
         np.testing.assert_array_equal(model.evaluate(d, x).ravel(), [1.0, 2.0])
 
 
@@ -227,7 +254,9 @@ def test_scaled_radius_is_independent_of_other_queries():
     kernel = Matern32Kernel(gamma=gamma)
     s = np.array([math.sqrt(2), math.sqrt(5)]) * (a * gamma)
     expected = (1 + s) * np.exp(-s)
-    model = GreKInterpolator(kernel, BetaGreedyPointSelectionRule(0), 1).fit(center, [1.0])
+    model = GreKInterpolator(kernel, BetaGreedyPointSelectionRule(0), 1).fit(
+        center, [1.0]
+    )
     for q in (queries[:1], queries, queries[::-1]):
         truth = expected[: len(q)] if q[0, 0] == 0 else expected[::-1]
         np.testing.assert_allclose(model.predict(q).ravel(), truth, rtol=1e-14)
@@ -235,3 +264,66 @@ def test_scaled_radius_is_independent_of_other_queries():
             np.testing.assert_allclose(
                 kernel.eval_prod(q, center, [1.0], size).ravel(), truth, rtol=1e-14
             )
+
+
+def test_gaussian_exp_minus_800_has_normal_derivatives():
+    h, g = 2.0**-200, 800.0 * 2.0**400
+    x, y = np.array([[0.0]]), np.array([[h]])
+    k = GaussianKernel(gamma=g)
+    assert k.eval(x, y).item() == 0
+    with localcontext() as ctx:
+        ctx.prec = 80
+        k_exact = Decimal(-800).exp()
+        for order, scale, op in [
+            (1, 2 * g * h, Operator(gradient=[1])),
+            (2, 3198 * g, Operator(laplacian=1)),
+        ]:
+            ref = float(Decimal(scale) * k_exact)
+            for actual in [
+                k.op_eval(x, y, op, Operator(value=1)),
+                k.partial_derivative(x, y, (order,), (0,)),
+            ]:
+                # log(gamma) and the subtraction are both rounded near 2**9.
+                np.testing.assert_allclose(actual, ref, rtol=2e-13, atol=0.0)
+
+
+def test_matern_zero_order_and_mixed_rows_share_scaled_geometry():
+    k = Matern32Kernel(gamma=2.0**-1022)
+    x = np.array([[2.0**1023], [-(2.0**1023)]])
+    ref = np.eye(2) + 5 * math.exp(-4) * np.fliplr(np.eye(2))
+    value, zero = Operator(value=1), Operator(partials={(0,): 1})
+    for left, right in ((value, value), (zero, zero), (value, zero)):
+        np.testing.assert_allclose(
+            k.op_eval(x, x, left, right), ref, atol=0, rtol=3e-15
+        )
+        np.testing.assert_allclose(
+            k.op_cross_diagonal(x, x[::-1], left, right), ref[0, 1], atol=0, rtol=3e-15
+        )
+    target = np.array([1.0, 2.0])
+    model = GreKCollocator(k, BetaGreedyPointSelectionRule(1), 2).fit(
+        x, zero, target, preselected_indices=[0, 1]
+    )
+    np.testing.assert_allclose(
+        ref @ model.selected_kernel_coefficients_, target, atol=0, rtol=3e-15
+    )
+
+    k = Matern32Kernel(gamma=2.5e-308)
+    x = np.array([[1.4e308, 1.4e308], [0.0, 0.0]])
+    z = x[1:]
+    op = Operator(value=1, partials={(1, 0): [0, 1]})
+    r = math.sqrt(2) * (1.4e308 * k.gamma)
+    expected = np.array([(1 + r) * math.exp(-r), 1])
+    expansion = KernelExpansion(k, z, [1.0], value)
+    for result in (
+        k.op_eval_prod(x, z, np.ones(1), op, value),
+        expansion.evaluate(x, op),
+        np.concatenate(
+            [
+                expansion.evaluate(x[i : i + 1], op.restrict(slice(i, i + 1)))
+                for i in range(2)
+            ]
+        ),
+        k.op_eval(x, z, op, value)[:, 0],
+        k.op_cross_diagonal(x, np.zeros_like(x), op, value),
+    ):
+        np.testing.assert_allclose(result, expected, rtol=3e-15, atol=0)

@@ -12,6 +12,7 @@ from grekic.kernel import (
     Matern52Kernel,
     Matern72Kernel,
     Matern92Kernel,
+    Operator,
     RBFKernel,
 )
 
@@ -43,15 +44,7 @@ def test_radial_declarations_and_shape_checks(family):
     assert not constant.is_spd
     assert constant.is_spd_on(x[:1])
     assert not constant.is_spd_on(x)
-    bad = family(distance_metric="misspelled")
-    for call in (
-        lambda: bad.diagonal(x),
-        lambda: bad.gradient_wrt_first(x, x),
-        lambda: bad.partial_derivative(x, x, (0,), (0,)),
-        lambda: bad.diagonal_directional_second(x, x, x),
-    ):
-        with pytest.raises(ValueError, match="Unsupported distance metric"):
-            call()
+    assert constant.max_collocation_order == np.inf
 
 
 def test_user_profiles_do_not_inherit_builtin_strict_pd_guarantees():
@@ -94,7 +87,9 @@ def test_external_radial_no_implicit_spd_and_legacy_difference_warning():
     k = ConstantRadial()
     assert not k.is_spd_on([[0.0], [1.0]])
     with pytest.warns(RuntimeWarning, match="precision"):
-        np.testing.assert_array_equal(k.laplacian_wrt_first([[0.0]], [[1.0]]), [[0.0]])
+        np.testing.assert_array_equal(
+            k.evaluate_distances_laplacian(np.ones((1, 1))), [[0.0]]
+        )
 
 
 @pytest.mark.parametrize("flag", ["False", 0, np.bool_(True)])
@@ -106,46 +101,12 @@ def test_strict_pd_requires_an_actual_bool(flag):
 
 @pytest.mark.parametrize("bad", [np.ones((2, 1)), [[True, 1.0], [1.0, True]]])
 def test_radial_adapters_validate_each_profile_before_arithmetic(bad):
-    class Invalid(ConstantRadial):
-        def evaluate_distances_gradient(self, r):
-            return bad
-
-        def evaluate_distances_laplacian(self, r):
-            return np.zeros_like(r)
-
-    x = np.array([[0.0], [1.0]])
-    for method in (Invalid().gradient_wrt_first, Invalid().laplacian_wrt_first):
-        with pytest.raises(ValueError):
-            method(x, x)
-
     class InvalidValues(ConstantRadial):
         def evaluate_distances(self, r):
             return bad
 
     with pytest.warns(RuntimeWarning, match="precision"), pytest.raises(ValueError):
         InvalidValues().evaluate_distances_gradient(np.ones((2, 2)))
-
-
-def test_right_radial_derivatives_check_overrides_before_sign_change():
-    class Rational(ConstantRadial):
-        def evaluate_distances(self, r):
-            return 2 / (1 + r**2)
-
-        def gradient_wrt_first(self, x, y):
-            delta = x[:, None, :] - y[None, :, :]
-            gradient = -4 * delta / (1 + np.sum(delta**2, axis=2, keepdims=True)) ** 2
-            # The derivative at (-1, 0) is exactly +1.
-            return gradient.astype(np.uint8) if np.all(gradient == 1) else gradient
-
-        def laplacian_wrt_first(self, x, y):
-            return np.full((len(x), len(y)), np.nan)
-
-    kernel = Rational()
-    x, y = np.array([[-1.0], [1.0]]), np.array([[0.0]])
-    np.testing.assert_array_equal(kernel.gradient_wrt_second(x[:1], y), [[[-1.0]]])
-    np.testing.assert_array_equal(kernel.gradient_wrt_second(x, y), [[[-1.0]], [[1.0]]])
-    with pytest.raises(ValueError, match="non-finite"):
-        kernel.laplacian_wrt_second(x, y)
 
 
 def test_external_radial_supports_zero_order_without_derivatives():
@@ -155,7 +116,9 @@ def test_external_radial_supports_zero_order_without_derivatives():
         k.partial_derivative([[2]], [[3]], (1,), (0,))
 
 
-@pytest.mark.parametrize("family,curvature", [(GaussianKernel, 2), (Matern52Kernel, 1 / 3)])
+@pytest.mark.parametrize(
+    "family,curvature", [(GaussianKernel, 2), (Matern52Kernel, 1 / 3)]
+)
 def test_unchanged_profile_inherits_analytic_partials(family, curvature):
     class Inherited(family):
         pass
@@ -163,21 +126,25 @@ def test_unchanged_profile_inherits_analytic_partials(family, curvature):
     x = np.zeros((1, 1))
     k = Inherited()
     np.testing.assert_allclose(k.partial_derivative(x, x, (2,), (0,)), [[-curvature]])
-    np.testing.assert_allclose(k.diagonal_laplacian_wrt_second(x), [-curvature])
+    np.testing.assert_allclose(
+        k.op_cross_diagonal(x, x, Operator(value=1), Operator(laplacian=1)),
+        [-curvature],
+    )
 
 
-def test_inherited_diagonal_uses_overridden_named_matrix_before_partials():
+def test_inherited_diagonal_uses_overridden_matrix_before_partials():
     class Direct(GaussianKernel):
-        def bilaplacian(self, X, Y):
+        def op_eval_direct(self, X, Y, L, M):
             assert X.shape == Y.shape == (1, 1)
-            return GaussianKernel().bilaplacian(X, Y)
+            return GaussianKernel().op_eval(X, Y, L, M)
 
         def partial_derivative(self, *args):
             pytest.fail("the complete formula is available")
 
     x = np.array([[0.0], [1.0]])
-    ev = g.GeneralizedKernelEvaluator(Direct())
-    np.testing.assert_array_equal(ev.diagonal(g.LaplacianFunctional(), x), [12.0, 12.0])
+    np.testing.assert_array_equal(
+        Direct().op_diagonal(x, Operator(laplacian=1)), [12.0, 12.0]
+    )
 
 
 @pytest.mark.parametrize("family", [GaussianKernel, Matern52Kernel])
@@ -200,13 +167,25 @@ def test_new_values_do_not_supply_inherited_derivatives(family, override):
     for call in (
         lambda: next(blocks),
         lambda: k.partial_derivative(x, x, (2,), (0,)),
-        lambda: k.gradient_wrt_first(x, x),
-        lambda: k.gradient_wrt_second(x, x),
-        lambda: k.laplacian_wrt_first(x, x),
-        lambda: k.diagonal_directional_second(x, x, x),
+        lambda: np.stack(
+            [
+                k.op_eval(x, x, Operator(gradient=e), Operator(value=1))
+                for e in np.eye(np.shape(x)[1])
+            ],
+            axis=-1,
+        ),
+        lambda: np.stack(
+            [
+                k.op_eval(x, x, Operator(value=1), Operator(gradient=e))
+                for e in np.eye(np.shape(x)[1])
+            ],
+            axis=-1,
+        ),
+        lambda: k.op_eval(x, x, Operator(laplacian=1), Operator(value=1)),
+        lambda: k.op_cross_diagonal(x, x, Operator(gradient=x), Operator(gradient=x)),
         lambda: k.evaluate_distances_gradient(x),
         lambda: k.evaluate_distances_laplacian(x),
-        lambda: g.GeneralizedKernelEvaluator(k).diagonal(g.LaplacianFunctional(), x),
+        lambda: k.op_diagonal(x, Operator(laplacian=1)),
     ):
         with pytest.raises(NotImplementedError):
             call()
@@ -225,8 +204,19 @@ def test_custom_partials_on_second_argument_do_not_assume_stationarity():
 
     k = Nonstationary()
     x, y = np.array([[0.0]]), np.array([[2.0]])
-    np.testing.assert_array_equal(k.gradient_wrt_second(x, y), [[[4.0]]])
-    np.testing.assert_array_equal(k.laplacian_wrt_second(x, y), [[2.0]])
+    np.testing.assert_array_equal(
+        np.stack(
+            [
+                k.op_eval(x, y, Operator(value=1), Operator(gradient=e))
+                for e in np.eye(np.shape(x)[1])
+            ],
+            axis=-1,
+        ),
+        [[[4.0]]],
+    )
+    np.testing.assert_array_equal(
+        k.op_eval(x, y, Operator(value=1), Operator(laplacian=1)), [[2.0]]
+    )
 
 
 @pytest.mark.parametrize(
@@ -238,9 +228,23 @@ def test_constant_kernel_endpoint_does_not_evaluate_overflowing_displacement(fam
     k = family(gamma=0)
     with np.errstate(over="raise", invalid="raise"):
         assert k.eval(x, y)[0, 0] == 1
-        assert k.gradient_wrt_first(x, y)[0, 0, 0] == 0
-        assert k.directional_second_derivative(x, y, [[1.0]], [[1.0]])[0, 0] == 0
-        assert k.bilaplacian(x, y)[0, 0] == 0
+        assert (
+            np.stack(
+                [
+                    k.op_eval(x, y, Operator(gradient=e), Operator(value=1))
+                    for e in np.eye(np.shape(x)[1])
+                ],
+                axis=-1,
+            )[0, 0, 0]
+            == 0
+        )
+        assert (
+            k.op_eval(x, y, Operator(gradient=[[1.0]]), Operator(gradient=[[1.0]]))[
+                0, 0
+            ]
+            == 0
+        )
+        assert k.op_eval(x, y, Operator(laplacian=1), Operator(laplacian=1))[0, 0] == 0
 
 
 @pytest.mark.parametrize("family", [GaussianKernel, Matern32Kernel])
@@ -303,12 +307,18 @@ def test_custom_kernel_controls_every_training_column():
 
     points = np.array([[0.0, 0.0], [-0.0, 1.0], [1.0, 1.0]])
     solver = GreKInterpolator(
-        CustomGaussian(gamma=1), BetaGreedyPointSelectionRule(0.0), 3, KeepLastModelSelectionRule()
+        CustomGaussian(gamma=1),
+        BetaGreedyPointSelectionRule(0.0),
+        3,
+        model_selection_rule=KeepLastModelSelectionRule(),
     )
     solver.fit(points, [1.0, 0.0, 2.0])
     np.testing.assert_array_equal(np.concatenate(calls), solver.selected_centers_)
     repeated = GreKInterpolator(
-        GaussianKernel(), BetaGreedyPointSelectionRule(0.0), 2, KeepLastModelSelectionRule()
+        GaussianKernel(),
+        BetaGreedyPointSelectionRule(0.0),
+        2,
+        model_selection_rule=KeepLastModelSelectionRule(),
     ).fit([[0.0, 1.0], [-0.0, 1.0]], [1.0, 1.0])
     assert repeated.n_selected_ == 1
     assert repeated.stop_reason_ == "power_too_small"
@@ -324,3 +334,56 @@ def test_matern_training_column_at_rounded_tail_boundary():
     kernel = Matern32Kernel(gamma=34.933238096346074)
     column = _training_columns(kernel, points)
     np.testing.assert_array_equal(column(0), kernel.eval(points, points[:1])[:, 0])
+
+
+@pytest.mark.parametrize("family", [GaussianKernel, Matern52Kernel])
+def test_radial_quantities_are_local_to_each_ordered_block(monkeypatch, family):
+    from collections import Counter
+
+    from grekic.kernel import radial_kernels as radial
+
+    calls = Counter()
+    distance = radial._distance
+    project = radial._direction_projection
+    make = family._factor_function
+
+    def counted_distance(x, y, **kwargs):
+        calls["distance"] += 1
+        return distance(x, y, **kwargs)
+
+    def counted_projection(x, y, directions, *, second=False):
+        calls["second" if second else "first"] += 1
+        return project(x, y, directions, second=second)
+
+    def counted_factors(self, r):
+        f = make(self, r)
+
+        def counted(n, k):
+            calls[n, k] += 1
+            return f(n, k)
+
+        return counted
+
+    monkeypatch.setattr(radial, "_distance", counted_distance)
+    monkeypatch.setattr(radial, "_direction_projection", counted_projection)
+    monkeypatch.setattr(family, "_factor_function", counted_factors)
+    k = family()
+    x = np.array([[0.2, 0.3], [0.4, 0.7]])
+    y = np.array([[0.5, 0.4]])
+    L = Operator(value=1, gradient=[2, -3], laplacian=-0.5)
+    M = Operator(value=-2, gradient=[-1, 4], laplacian=3)
+    before = k.op_eval(x, y, L, M)
+    assert calls["distance"] == calls["first"] == calls["second"] == 1
+    assert all(calls[n, j] == 1 for n in range(5) for j in range((n + 1) // 2, n + 1))
+    x[0, 0] = 0.6
+    after = k.op_eval(x, y, L, M)
+    assert after[0, 0] != before[0, 0] and calls["distance"] == 2
+    calls.clear()
+    blocks = list(
+        k.partial_derivatives(
+            x, y, [((2, 0), (0, 0)), ((1, 0), (1, 0)), ((2, 0), (0, 0))]
+        )
+    )
+    assert calls == {"distance": 1, (2, 1): 1, (2, 2): 1}
+    np.testing.assert_array_equal(blocks[0], blocks[2])
+    np.testing.assert_array_equal(blocks[0], -blocks[1])

@@ -6,10 +6,10 @@ import numpy as np
 import pytest
 
 import grekic as g
-from grekic.kernel import GaussianKernel, Matern32Kernel, validate_multi_index
+from grekic.kernel import GaussianKernel, Matern32Kernel
+from grekic.kernel.differentiation import validate_multi_index
 from grekic.utils import (
     as_valid_point_matrix,
-    pairwise_distance,
     pairwise_euclidean_distance,
 )
 from grekic.utils.distances import pairwise_squared_euclidean_distance
@@ -18,11 +18,13 @@ from grekic.utils.validation import validate_index_range
 
 @pytest.mark.parametrize("sequence", [deque, UserList])
 def test_restriction_checks_integer_types_before_array_promotion(sequence):
-    f = g.DirectionalDerivativeFunctional([[1.0], [2.0]])
+    from grekic.utils.validation import _as_1d_integer_array
+
     with pytest.raises(ValueError):
-        f.restrict(sequence([True, 0]))
-    selected = f.restrict(sequence([np.uint64(1), 0]))
-    np.testing.assert_array_equal(selected.directions, [[2.0], [1.0]])
+        _as_1d_integer_array(sequence([True, 0]), name="indices")
+    np.testing.assert_array_equal(
+        _as_1d_integer_array(sequence([np.uint64(1), 0]), name="indices"), [1, 0]
+    )
 
 
 @pytest.mark.parametrize(
@@ -39,8 +41,6 @@ def test_numeric_parameters_do_not_cast_other_types(value):
 def test_indices_are_validated_before_conversion(value):
     with pytest.raises(ValueError, match="index"):
         validate_index_range(value, lo=0, hi=2, name="index")
-    with pytest.raises(ValueError, match="chunk_size"):
-        GaussianKernel().eval_prod([[0]], [[0]], [1.0], chunk_size=value)
     with pytest.raises(ValueError, match="dimension"):
         validate_multi_index((0,), dimension=value)
 
@@ -57,27 +57,10 @@ def test_numpy_integer_types_and_bounds():
     "points", [np.empty((1, 0)), [[1j]], [[np.inf]], [[np.nan]], [["2"]], [[0.0, True]]]
 )
 def test_invalid_coordinates_rejected_across_entry_points(points):
-    for k in (GaussianKernel(), Matern32Kernel()):
-        for evaluate in (k.diagonal, k.is_spd_on):
-            with pytest.raises(ValueError):
-                evaluate(points)
-        with pytest.raises(ValueError):
-            k.eval(points, points)
+    with pytest.raises(ValueError):
+        g.KernelExpansion(GaussianKernel(), points, [1])
     with pytest.raises(ValueError):
         pairwise_squared_euclidean_distance(points, points)
-
-
-def test_repeated_signed_zeros_are_detected_explicitly():
-    from grekic import build_training_data
-
-    rows = build_training_data([[0.0, 1.0], [-0.0, 1.0]], [1.0, 1.0]).duplicate_groups()
-    assert rows[0].indices == (0, 1)
-
-
-def test_pairwise_distance_rejects_unknown_metric():
-    X = np.zeros((1, 2))
-    with pytest.raises(ValueError, match="Unsupported distance metric"):
-        pairwise_distance(X, X, metric="manhattan")
 
 
 def test_pairwise_distance_rejects_shape_mismatch():
@@ -101,6 +84,6 @@ def test_public_validation_helper_accepts_point_matrix():
 def test_durations_cannot_stand_in_for_numbers():
     dt = np.timedelta64(3, "ns")
     with pytest.raises(ValueError):
-        g.CollocationCondition(dt, "x", 0, [1.0], 0.0, g.ValueFunctional())
+        g.Operator(value=dt)
     with pytest.raises(ValueError):
-        g.FunctionalTerm(dt, g.ValueFunctional())
+        g.Operator(partials={(dt,): 1})

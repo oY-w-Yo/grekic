@@ -9,6 +9,7 @@ from grekic.kernel import (
     Matern52Kernel,
     Matern72Kernel,
     Matern92Kernel,
+    Operator,
 )
 
 from ..kernels import FeatureKernel, quadratic_features
@@ -23,7 +24,9 @@ def test_finite_rank_on_distinct_points():
     features = np.column_stack((np.ones(len(x)), x, x**2))
     np.testing.assert_array_equal(gram, (features * [1, 2, 1]) @ features.T)
     np.testing.assert_array_equal(kernel.diagonal(x), np.diag(gram))
-    np.testing.assert_array_equal(kernel.eval_prod(x, x, [1, -4, 6, -4, 1]), np.zeros(len(x)))
+    np.testing.assert_array_equal(
+        kernel.eval_prod(x, x, [1, -4, 6, -4, 1]), np.zeros(len(x))
+    )
     assert not kernel.is_spd_on(x)
 
 
@@ -90,12 +93,24 @@ def test_rbf_second_argument_derivatives_match_symmetry():
     kernel = GaussianKernel(gamma=0.7)
 
     np.testing.assert_allclose(
-        kernel.gradient_wrt_second(X, Y),
-        -kernel.gradient_wrt_first(X, Y),
+        np.stack(
+            [
+                kernel.op_eval(X, Y, Operator(value=1), Operator(gradient=e))
+                for e in np.eye(np.shape(X)[1])
+            ],
+            axis=-1,
+        ),
+        -np.stack(
+            [
+                kernel.op_eval(X, Y, Operator(gradient=e), Operator(value=1))
+                for e in np.eye(np.shape(X)[1])
+            ],
+            axis=-1,
+        ),
     )
     np.testing.assert_allclose(
-        kernel.laplacian_wrt_second(X, Y),
-        kernel.laplacian_wrt_first(X, Y),
+        kernel.op_eval(X, Y, Operator(value=1), Operator(laplacian=1)),
+        kernel.op_eval(X, Y, Operator(laplacian=1), Operator(value=1)),
     )
 
 
@@ -138,20 +153,27 @@ def test_gaussian_bilaplacian_matches_closed_form_and_finite_difference():
     expected = (
         16.0 * gamma**4 * r_sq * r_sq - 16.0 * gamma**3 * 3.0 * r_sq + 12.0 * gamma**2
     ) * np.exp(-gamma * r_sq)
-    np.testing.assert_allclose(kernel.bilaplacian(X, Y), expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        kernel.op_eval(X, Y, Operator(laplacian=1), Operator(laplacian=1)),
+        expected,
+        rtol=1e-12,
+        atol=1e-12,
+    )
 
     x0 = np.array([[0.3]])
     y0 = np.array([[-0.4]])
     h = 1e-4
 
     def lap_y_at(x):
-        return kernel.laplacian_wrt_second(np.array([[x]]), y0)[0, 0]
+        return kernel.op_eval(
+            np.array([[x]]), y0, Operator(value=1), Operator(laplacian=1)
+        )[0, 0]
 
-    finite_diff = (lap_y_at(x0[0, 0] + h) - 2.0 * lap_y_at(x0[0, 0]) + lap_y_at(x0[0, 0] - h)) / (
-        h * h
-    )
+    finite_diff = (
+        lap_y_at(x0[0, 0] + h) - 2.0 * lap_y_at(x0[0, 0]) + lap_y_at(x0[0, 0] - h)
+    ) / (h * h)
     np.testing.assert_allclose(
-        kernel.bilaplacian(x0, y0)[0, 0],
+        kernel.op_eval(x0, y0, Operator(laplacian=1), Operator(laplacian=1))[0, 0],
         finite_diff,
         rtol=2e-5,
         atol=2e-5,
@@ -167,7 +189,9 @@ def test_gaussian_bilaplacian_matches_closed_form_and_finite_difference():
         Matern92Kernel(gamma=1.7),
     ],
 )
-def test_smooth_rbf_directional_and_bilaplacian_derivatives_match_finite_differences(kernel):
+def test_smooth_rbf_directional_and_bilaplacian_derivatives_match_finite_differences(
+    kernel,
+):
     rng = np.random.default_rng(7)
     X = rng.uniform(-0.8, 0.8, size=(4, 3))
     Y = rng.uniform(-0.8, 0.8, size=(3, 3))
@@ -189,12 +213,12 @@ def test_smooth_rbf_coincident_points_and_symmetry(kernel):
     X = np.array([[0.0, 0.0], [0.4, -0.3], [-0.2, 0.5]])
     A = np.array([[1.0, 0.0], [0.6, -0.8], [0.0, 2.0]])
 
-    d1_first = kernel.directional_derivative_wrt_first(X, X, A)
-    d1_second = kernel.directional_derivative_wrt_second(X, X, A)
-    d2 = kernel.directional_second_derivative(X, X, A, A)
-    lap_d = kernel.laplacian_directional_derivative(X, X, A)
-    d_lap = kernel.directional_derivative_laplacian(X, X, A)
-    bilap = kernel.bilaplacian(X, X)
+    d1_first = kernel.op_eval(X, X, Operator(gradient=A), Operator(value=1))
+    d1_second = kernel.op_eval(X, X, Operator(value=1), Operator(gradient=A))
+    d2 = kernel.op_eval(X, X, Operator(gradient=A), Operator(gradient=A))
+    lap_d = kernel.op_eval(X, X, Operator(laplacian=1), Operator(gradient=A))
+    d_lap = kernel.op_eval(X, X, Operator(gradient=A), Operator(laplacian=1))
+    bilap = kernel.op_eval(X, X, Operator(laplacian=1), Operator(laplacian=1))
 
     for mat in (d1_first, d1_second, d2, lap_d, d_lap, bilap):
         assert np.all(np.isfinite(mat))

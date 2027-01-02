@@ -5,13 +5,10 @@ import numpy as np
 import pytest
 
 from grekic.kernel import (
-    FunctionalTerm,
     GaussianKernel,
-    GeneralizedKernelEvaluator,
-    LinearCombinationFunctional,
     Matern32Kernel,
     Matern92Kernel,
-    ValueFunctional,
+    Operator,
 )
 from grekic.utils import pairwise_euclidean_distance
 from grekic.utils.distances import (
@@ -38,7 +35,11 @@ def _verify_geometry(p, q, first, second):
         assert abs(f(squared[i, j]) - ref) <= eta(d + 2) * ref
         # Square the bound to compare rationals without rounding the square root.
         assert distance[i, j] >= 0
-        assert (1 - eta(d + 3)) ** 2 * ref <= f(distance[i, j]) ** 2 <= (1 + eta(d + 3)) ** 2 * ref
+        assert (
+            (1 - eta(d + 3)) ** 2 * ref
+            <= f(distance[i, j]) ** 2
+            <= (1 + eta(d + 3)) ** 2 * ref
+        )
         for value, direction in ((left[i, j], first[i]), (right[i, j], second[j])):
             terms = [v * f(w) for v, w in zip(z, direction)]
             assert abs(f(value) - sum(terms)) <= eta(d + 1) * sum(map(abs, terms))
@@ -73,7 +74,7 @@ def test_ordered_pair_geometry_from_exact_stored_coordinates():
     for i in range(len(x)):
         _verify_geometry(x[i : i + 1], y, a[i : i + 1], b)
         _verify_geometry(y, x[i : i + 1], b, a[i : i + 1])
-    actual = GaussianKernel().directional_derivative_wrt_first(x, y, a)
+    actual = GaussianKernel().op_eval(x, y, Operator(gradient=a), Operator(value=1))
     assert math.isclose(actual[0, 1], 2.0**-26 * math.exp(-2.0), rel_tol=1e-15)
 
 
@@ -81,7 +82,9 @@ def test_ordered_pair_geometry_from_exact_stored_coordinates():
 def test_representable_distance_and_matern_value_despite_squared_range(scale):
     x, y = [[0.0]], [[scale]]
     assert pairwise_euclidean_distance(x, y)[0, 0] == scale
-    assert pairwise_squared_euclidean_distance(x, y)[0, 0] == (0.0 if scale < 1 else math.inf)
+    assert pairwise_squared_euclidean_distance(x, y)[0, 0] == (
+        0.0 if scale < 1 else math.inf
+    )
     k = Matern32Kernel(gamma=1 / scale)
     assert math.isclose(k.eval(x, y)[0, 0], 2 / math.e, rel_tol=3e-16)
     assert GaussianKernel(gamma=0).eval(x, y)[0, 0] == 1.0
@@ -97,10 +100,11 @@ def test_extreme_gamma_with_unrepresentable_intermediate_square():
     k = Matern32Kernel(gamma=1e-308)
     x, y = [[1e308]], [[-1e308]]
     expected = 3 * math.exp(-2)
-    doubled = LinearCombinationFunctional((FunctionalTerm(2.0, ValueFunctional()),))
-    mixed = GeneralizedKernelEvaluator(k).evaluate(doubled, x, ValueFunctional(), y)
+    mixed = k.op_eval(x, y, Operator(value=2), Operator(value=1))
     assert math.isclose(mixed[0, 0], 2 * expected, rel_tol=8e-16)
-    assert math.isclose(k.partial_derivative(x, y, (0,), (0,))[0, 0], expected, rel_tol=8e-16)
+    assert math.isclose(
+        k.partial_derivative(x, y, (0,), (0,))[0, 0], expected, rel_tol=8e-16
+    )
 
 
 def test_norm_and_direct_squares_near_the_range_boundary():
@@ -110,10 +114,14 @@ def test_norm_and_direct_squares_near_the_range_boundary():
     np.testing.assert_array_equal(pairwise_euclidean_distance(X, zeros), [[10 * m]])
     # Each individual square is one unit of the subnormal grid.
     X.fill(2.0**-537)
-    np.testing.assert_array_equal(pairwise_squared_euclidean_distance(X, zeros), [[100 * m]])
+    np.testing.assert_array_equal(
+        pairwise_squared_euclidean_distance(X, zeros), [[100 * m]]
+    )
     # The norm is still representable when individual squares round to zero.
     X.fill(2.0**-538)
-    np.testing.assert_array_equal(pairwise_euclidean_distance(X, zeros), [[10 * 2.0**-538]])
+    np.testing.assert_array_equal(
+        pairwise_euclidean_distance(X, zeros), [[10 * 2.0**-538]]
+    )
 
 
 def test_self_distances_are_exactly_zero_only_for_aligned_points():
